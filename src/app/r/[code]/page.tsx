@@ -2,6 +2,7 @@
 
 import { use, useEffect, useRef, useState } from "react";
 import Link from "next/link";
+import { DriftLogo } from "@/components/DriftLogo";
 import { FileIcon } from "@/components/FileIcon";
 import {
   formatBytes,
@@ -11,7 +12,12 @@ import {
   MEMORY_SINK_WARNING_TEXT,
   shouldWarnMemoryMode,
 } from "@/lib/format";
-import { establishPeerConnection, type EstablishedPeer } from "@/lib/peer";
+import {
+  establishPeerConnection,
+  PEER_DISCONNECTED_ERROR_MESSAGE,
+  watchPeerDisconnect,
+  type EstablishedPeer,
+} from "@/lib/peer";
 import type { OfferFileMessage } from "@/lib/protocol";
 import { isValidRoomCode, normalizeRoomCode } from "@/lib/room-code";
 import { SignalingClient } from "@/lib/signaling-client";
@@ -20,11 +26,22 @@ import {
   isSaveFilePickerSupported,
   MemorySink,
   SaveFilePickerSink,
+  TransferStallError,
   type FileSink,
   type PersistentReceiver,
   type ReceiveTransferResult,
   type TransferProgress,
 } from "@/lib/transfer";
+
+interface WakeLockSentinelLike {
+  release(): Promise<void>;
+}
+
+interface NavigatorWithWakeLock {
+  wakeLock?: {
+    request(type: "screen"): Promise<WakeLockSentinelLike>;
+  };
+}
 
 type ReceiverPhase =
   | "invalid-code"
@@ -116,7 +133,28 @@ export default function ReceiveRoomPage({
     let signaling: SignalingClient | null = null;
     let established: EstablishedPeer | null = null;
     let receiver: PersistentReceiver | null = null;
+    let stopWatchDisconnect: (() => void) | null = null;
     let disposed = false;
+    let disconnected = false;
+
+    const handleDisconnect = (message: string) => {
+      if (disposed || disconnected) return;
+      disconnected = true;
+      stopWatchDisconnect?.();
+      stopWatchDisconnect = null;
+      if (pendingOfferRef.current) {
+        pendingOfferRef.current.resolve(null);
+        pendingOfferRef.current = null;
+        setPendingOffer(null);
+      }
+      receiver?.dispose();
+      receiverRef.current = null;
+      releaseActiveSink(activeSinkRef);
+      setActiveTransfer(null);
+      established?.close();
+      setPhase("disconnected");
+      setErrorMessage(message);
+    };
 
     setPhase("connecting-signaling");
     setErrorMessage(null);
@@ -205,29 +243,32 @@ export default function ReceiveRoomPage({
             },
             onError: (err) => {
               if (disposed) return;
+              if (err instanceof TransferStallError) {
+                handleDisconnect(err.message);
+                return;
+              }
               releaseActiveSink(activeSinkRef);
               setActiveTransfer(null);
               setErrorMessage(err.message);
             },
             onChannelClose: (hadActive) => {
-              if (disposed) return;
-              if (pendingOfferRef.current) {
-                pendingOfferRef.current.resolve(null);
-                pendingOfferRef.current = null;
-                setPendingOffer(null);
-              }
-              releaseActiveSink(activeSinkRef);
-              setActiveTransfer(null);
-              setPhase("disconnected");
-              setErrorMessage(
+              handleDisconnect(
                 hadActive
-                  ? "Bağlantı aktarım tamamlanmadan koptu."
+                  ? "Bağlantı kesildi. Aktarım tamamlanamadı."
                   : "Gönderici bağlantıyı kapattı.",
               );
             },
           });
 
           receiverRef.current = receiver;
+          stopWatchDisconnect = watchPeerDisconnect(established.pc, () => {
+            const hadActive = activeSinkRef.current !== null;
+            handleDisconnect(
+              hadActive
+                ? "Bağlantı kesildi. Aktarım tamamlanamadı."
+                : PEER_DISCONNECTED_ERROR_MESSAGE,
+            );
+          });
           setPhase("connected");
         } catch (err) {
           if (disposed) return;
@@ -246,6 +287,7 @@ export default function ReceiveRoomPage({
       disposed = true;
       clearTimeout(startTimer);
       abortController.abort();
+      stopWatchDisconnect?.();
       if (pendingOfferRef.current) {
         pendingOfferRef.current.resolve(null);
         pendingOfferRef.current = null;
@@ -257,6 +299,66 @@ export default function ReceiveRoomPage({
       signaling?.close();
     };
   }, [code, codeIsValid]);
+
+  const isTransferActive = phase === "connected" && activeTransfer !== null;
+
+  // Aktif aktarım sırasında ekranı uyanık tut (Screen Wake Lock API)
+  useEffect(() => {
+    if (!isTransferActive) return;
+    const nav = navigator as unknown as NavigatorWithWakeLock;
+    if (!nav.wakeLock) return;
+
+    let released = false;
+    let sentinel: WakeLockSentinelLike | null = null;
+
+    const requestLock = async () => {
+      if (released || !nav.wakeLock) return;
+      try {
+        const lock = await nav.wakeLock.request("screen");
+        if (released) {
+          void lock.release().catch(() => undefined);
+          return;
+        }
+        sentinel = lock;
+      } catch {
+        // Desteklenmeyen veya izin verilmeyen ortamlarda sessizce atla
+      }
+    };
+
+    const onVisibilityChange = () => {
+      if (document.visibilityState === "visible" && sentinel === null) {
+        void requestLock();
+      } else if (document.visibilityState === "hidden") {
+        sentinel = null;
+      }
+    };
+
+    void requestLock();
+    document.addEventListener("visibilitychange", onVisibilityChange);
+
+    return () => {
+      released = true;
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+      const current = sentinel;
+      sentinel = null;
+      if (current) {
+        void current.release().catch(() => undefined);
+      }
+    };
+  }, [isTransferActive]);
+
+  // Aktif aktarım sürerken yanlışlıkla sekmeyi kapatmayı/yenilemeyi önle
+  useEffect(() => {
+    if (!isTransferActive) return;
+    const handleBeforeUnload = (e: BeforeUnloadEvent) => {
+      e.preventDefault();
+      e.returnValue = "";
+    };
+    window.addEventListener("beforeunload", handleBeforeUnload);
+    return () => {
+      window.removeEventListener("beforeunload", handleBeforeUnload);
+    };
+  }, [isTransferActive]);
 
   // Kritik: showSaveFilePicker doğrudan tıklama işleyicisinde, öncesinde await olmadan açılır.
   const handleAccept = () => {
@@ -318,16 +420,25 @@ export default function ReceiveRoomPage({
 
   return (
     <main className="mx-auto flex min-h-screen max-w-xl flex-col gap-6 px-4 py-8">
-      <header className="flex items-center justify-between">
-        <div>
-          <h1 className="text-2xl font-semibold tracking-tight">Dosya Al</h1>
-          <p className="font-mono text-xs text-neutral-500 dark:text-neutral-400">
-            Oda: {formatRoomCodeDisplay(code)}
-          </p>
+      <header className="flex items-center justify-between gap-3">
+        <div className="flex items-center gap-3">
+          <Link
+            href="/"
+            aria-label="Drift ana sayfasına dön"
+            className="shrink-0 rounded-lg transition hover:opacity-80"
+          >
+            <DriftLogo size={30} />
+          </Link>
+          <div>
+            <h1 className="text-2xl font-semibold tracking-tight">Dosya Al</h1>
+            <p className="font-mono text-xs text-neutral-500 dark:text-neutral-400">
+              Oda: {formatRoomCodeDisplay(code)}
+            </p>
+          </div>
         </div>
         <Link
           href="/"
-          className="rounded-lg border border-neutral-300 px-3 py-1.5 text-xs font-medium hover:bg-neutral-100 dark:border-neutral-700 dark:hover:bg-neutral-800"
+          className="shrink-0 rounded-lg border border-neutral-300 px-3 py-1.5 text-xs font-medium hover:bg-neutral-100 dark:border-neutral-700 dark:hover:bg-neutral-800"
         >
           Ana Sayfa
         </Link>
@@ -472,6 +583,12 @@ export default function ReceiveRoomPage({
                 <p className="text-xs text-neutral-500">Aktarım başlıyor...</p>
               )}
             </div>
+          )}
+
+          {activeTransfer && (
+            <p className="text-xs text-neutral-500 dark:text-neutral-400">
+              Aktarım bitene kadar bu sekmeyi açık tutun.
+            </p>
           )}
 
           {!pendingOffer && !activeTransfer && (

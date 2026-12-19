@@ -39,6 +39,16 @@
   - **Render (Sinyalizasyon Web Service):** Başlatma komutu `npm run start:signaling`, sağlık kontrolü yolu `/health`. `PORT` Render tarafından otomatik atanır (yerelde varsayılan `8787`). `TRUST_PROXY` varsayılan olarak etkindir (`false` verilmedikçe).
   - **Vercel (Next.js Uygulaması):** `NEXT_PUBLIC_SIGNALING_URL` = `wss://<render-servis-adi>.onrender.com` (tanımlı değilse yerel geliştirme fallback'i `ws(s)://<hostname>:8787` çalışır).
 
+## Ne Yapıldı (Görev 5 — Mobil Kopma Algılama, Wake Lock ve Sekme Koruması)
+
+- **Aktarım Duraksama ve Kopma Algılama (`src/lib/transfer.ts`, `src/lib/peer.ts`):**
+  - Aktif aktarım sırasında 12 sn boyunca yeni veri parçası gelmezse (veya gönderici tarafında tampon boşalmazsa) `TransferStallError` tetiklenir (`DEFAULT_STALL_TIMEOUT_MS = 12_000`); açık `FileSink` (`abort()`) ve bellek tamponları temizlenerek `"Bağlantı kesildi..."` hatası gösterilir.
+  - `watchPeerDisconnect` (`src/lib/peer.ts`): kurulmuş WebRTC bağlantısında `iceConnectionState`/`connectionState` `failed`/`closed` olunca hemen, `disconnected` olup 5 sn (`ICE_DISCONNECT_GRACE_MS`) içinde toparlanmazsa kopma bildirir; gönderici ve alıcı ekranları kopmada açık aktarımları/sink'leri temizleyip `"Bağlantı kesildi"` durumuna geçer.
+- **Ekranı Uyanık Tutma ve Sekme Koruması (`src/app/send/page.tsx`, `src/app/r/[code]/page.tsx`):**
+  - Aktif aktarım sırasında destekleyen tarayıcılarda Screen Wake Lock API (`navigator.wakeLock.request("screen")`) etkinleştirilir; aktarım bitince, iptal olunca, hata/kopma oluşunca veya sekme kapanınca serbest bırakılır (desteklemeyen tarayıcılarda sessizce atlanır).
+  - Aktif aktarım sürerken yanlışlıkla sekmeyi kapatmayı/yenilemeyi önlemek için `beforeunload` uyarısı ve aktarım kartının altında düşük kontrastlı `"Aktarım bitene kadar bu sekmeyi açık tutun."` notu eklendi.
+- **Test ve Doğrulama:** `src/lib/cleanup.test.ts` ve `src/lib/peer.test.ts` içine duraksama zaman aşımı, sayaç sıfırlama, `MemorySink`/yazma akışı temizliği ve `watchPeerDisconnect` birim testleri eklendi. Toplam 80/80 Vitest, `npm run lint`, `npx tsc --noEmit` ve `npm run build` hatasız geçti.
+
 ## Ertelenen İyileştirmeler
 
 - **Alıcı tarafı geri basınç:** Yavaş `sink.write` durumunda alıcı kuyruğunun bellekte sınırsız büyümesini önleyecek sınır/geri basınç mekanizması.

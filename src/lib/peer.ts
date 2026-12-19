@@ -9,9 +9,12 @@ export const ICE_SERVERS: RTCIceServer[] = [
 ];
 
 export const ICE_TIMEOUT_MS = 15_000;
+export const ICE_DISCONNECT_GRACE_MS = 5_000;
 
 export const ICE_TIMEOUT_ERROR_MESSAGE =
   "Bağlantı kurulamadı. v1'de iki cihaz aynı ağda olmalı.";
+
+export const PEER_DISCONNECTED_ERROR_MESSAGE = "Bağlantı kesildi.";
 
 export interface IceCandidateEventLike {
   candidate: { toJSON?: () => RTCIceCandidateInit } | RTCIceCandidateInit | null;
@@ -117,6 +120,8 @@ export function establishPeerConnection(
       if (peerConnected && channel.readyState === "open") {
         settled = true;
         cleanupSignalingListeners();
+        pc.onconnectionstatechange = null;
+        pc.oniceconnectionstatechange = null;
         // Eşleşme bitti; sinyalizasyondan ayrıl ve kapat
         try {
           signaling.send({ type: "leave", code });
@@ -314,4 +319,85 @@ export function establishPeerConnection(
     }
     signal?.addEventListener("abort", onAbort, { once: true });
   });
+}
+
+function isTerminalPeerState(pc: PeerConnectionLike): boolean {
+  return (
+    pc.iceConnectionState === "failed" ||
+    pc.iceConnectionState === "closed" ||
+    pc.connectionState === "failed" ||
+    pc.connectionState === "closed"
+  );
+}
+
+function isDisconnectedPeerState(pc: PeerConnectionLike): boolean {
+  return (
+    pc.iceConnectionState === "disconnected" ||
+    pc.connectionState === "disconnected"
+  );
+}
+
+/**
+ * Kurulmuş WebRTC bağlantısında ICE / connectionState kopmalarını izler.
+ * `failed`/`closed` hemen, `disconnected` ise `graceMs` içinde toparlanmazsa
+ * `onDisconnect` çağrılır. Dönen fonksiyon izleyiciyi temizler.
+ */
+export function watchPeerDisconnect(
+  pc: PeerConnectionLike,
+  onDisconnect: () => void,
+  graceMs = ICE_DISCONNECT_GRACE_MS,
+): () => void {
+  let active = true;
+  let graceTimer: ReturnType<typeof setTimeout> | null = null;
+
+  const clearGraceTimer = () => {
+    if (graceTimer !== null) {
+      clearTimeout(graceTimer);
+      graceTimer = null;
+    }
+  };
+
+  const cleanup = () => {
+    active = false;
+    clearGraceTimer();
+    if (pc.oniceconnectionstatechange === evaluate) {
+      pc.oniceconnectionstatechange = null;
+    }
+    if (pc.onconnectionstatechange === evaluate) {
+      pc.onconnectionstatechange = null;
+    }
+  };
+
+  const triggerDisconnect = () => {
+    if (!active) return;
+    cleanup();
+    onDisconnect();
+  };
+
+  const evaluate = () => {
+    if (!active) return;
+    if (isTerminalPeerState(pc)) {
+      triggerDisconnect();
+      return;
+    }
+    if (isDisconnectedPeerState(pc)) {
+      if (graceTimer === null) {
+        graceTimer = setTimeout(() => {
+          graceTimer = null;
+          if (!active) return;
+          if (isTerminalPeerState(pc) || isDisconnectedPeerState(pc)) {
+            triggerDisconnect();
+          }
+        }, graceMs);
+      }
+      return;
+    }
+    clearGraceTimer();
+  };
+
+  pc.oniceconnectionstatechange = evaluate;
+  pc.onconnectionstatechange = evaluate;
+  evaluate();
+
+  return cleanup;
 }

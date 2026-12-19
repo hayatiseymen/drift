@@ -78,6 +78,17 @@ const PROGRESS_THROTTLE_MS = 100;
 export const DEFAULT_ACCEPT_TIMEOUT_MS = 60_000;
 export const DEFAULT_RESULT_TIMEOUT_MS = 60_000;
 export const DEFAULT_OFFER_DECISION_TIMEOUT_MS = 60_000;
+export const DEFAULT_STALL_TIMEOUT_MS = 12_000;
+
+export const STALL_DISCONNECT_ERROR_MESSAGE =
+  "Bağlantı kesildi. Karşı cihazdan veri akışı durdu.";
+
+export class TransferStallError extends Error {
+  constructor(message = STALL_DISCONNECT_ERROR_MESSAGE) {
+    super(message);
+    this.name = "TransferStallError";
+  }
+}
 
 export function sanitizeFileName(rawName: string): string {
   const segments = rawName.split(/[/\\]+/).filter((s) => s.length > 0);
@@ -301,6 +312,7 @@ function waitForBufferDrain(
   channel: DataChannelLike,
   lowWaterMark: number,
   signal?: AbortSignal,
+  stallTimeoutMs = DEFAULT_STALL_TIMEOUT_MS,
 ): Promise<void> {
   if (channel.bufferedAmount <= lowWaterMark) {
     return Promise.resolve();
@@ -309,7 +321,13 @@ function waitForBufferDrain(
   channel.bufferedAmountLowThreshold = lowWaterMark;
 
   return new Promise<void>((resolve, reject) => {
+    let stallTimer: ReturnType<typeof setTimeout> | null = null;
+
     const cleanup = () => {
+      if (stallTimer !== null) {
+        clearTimeout(stallTimer);
+        stallTimer = null;
+      }
       channel.removeEventListener("bufferedamountlow", onLow);
       channel.removeEventListener("close", onClose);
       channel.removeEventListener("error", onError);
@@ -333,6 +351,13 @@ function waitForBufferDrain(
       reject(new DOMException("Aktarım iptal edildi.", "AbortError"));
     };
 
+    if (stallTimeoutMs > 0 && Number.isFinite(stallTimeoutMs)) {
+      stallTimer = setTimeout(() => {
+        cleanup();
+        reject(new TransferStallError());
+      }, stallTimeoutMs);
+    }
+
     channel.addEventListener("bufferedamountlow", onLow);
     channel.addEventListener("close", onClose);
     channel.addEventListener("error", onError);
@@ -355,6 +380,7 @@ export interface SendFileOptions {
   lowWaterMark?: number;
   acceptTimeoutMs?: number;
   resultTimeoutMs?: number;
+  stallTimeoutMs?: number;
   signal?: AbortSignal;
   onProgress?: (progress: TransferProgress) => void;
 }
@@ -378,6 +404,7 @@ export async function sendFileOverChannel(
   const lowWaterMark = options.lowWaterMark ?? LOW_WATER_MARK;
   const acceptTimeoutMs = options.acceptTimeoutMs ?? DEFAULT_ACCEPT_TIMEOUT_MS;
   const resultTimeoutMs = options.resultTimeoutMs ?? DEFAULT_RESULT_TIMEOUT_MS;
+  const stallTimeoutMs = options.stallTimeoutMs ?? DEFAULT_STALL_TIMEOUT_MS;
 
   let peerCancelled = false;
   let channelClosed = false;
@@ -562,7 +589,12 @@ export async function sendFileOverChannel(
       }
 
       if (channel.bufferedAmount > highWaterMark) {
-        await waitForBufferDrain(channel, lowWaterMark, options.signal);
+        await waitForBufferDrain(
+          channel,
+          lowWaterMark,
+          options.signal,
+          stallTimeoutMs,
+        );
       }
 
       hasher.update(chunk);
@@ -645,6 +677,7 @@ export interface ReceiveFileOptions {
   onOffer: (offer: OfferFileMessage) => Promise<FileSink | null>;
   onProgress?: (progress: TransferProgress) => void;
   offerDecisionTimeoutMs?: number;
+  stallTimeoutMs?: number;
   signal?: AbortSignal;
 }
 
@@ -714,8 +747,31 @@ export function receiveFileOverChannel(
     let reportProgress: (transferredBytes: number, force?: boolean) => void = () =>
       undefined;
     let queue: Promise<void> = Promise.resolve();
+    let stallTimer: ReturnType<typeof setTimeout> | null = null;
+    const stallTimeoutMs = options.stallTimeoutMs ?? DEFAULT_STALL_TIMEOUT_MS;
+
+    const clearStallTimer = () => {
+      if (stallTimer !== null) {
+        clearTimeout(stallTimer);
+        stallTimer = null;
+      }
+    };
+
+    const armStallTimer = () => {
+      clearStallTimer();
+      if (!(stallTimeoutMs > 0 && Number.isFinite(stallTimeoutMs))) {
+        return;
+      }
+      stallTimer = setTimeout(() => {
+        stallTimer = null;
+        if (!settled && activeOffer !== null) {
+          finishReject(new TransferStallError());
+        }
+      }, stallTimeoutMs);
+    };
 
     const cleanup = () => {
+      clearStallTimer();
       channel.removeEventListener("message", onMessage);
       channel.removeEventListener("close", onClose);
       channel.removeEventListener("error", onError);
@@ -801,6 +857,7 @@ export function receiveFileOverChannel(
           );
           sendControl(channel, { kind: "accept", id: sanitizedOffer.id });
           reportProgress(0, true);
+          armStallTimer();
           return;
         }
 
@@ -894,6 +951,7 @@ export function receiveFileOverChannel(
       hasher.update(chunk);
       await sink.write(chunk);
       receivedBytes += chunk.byteLength;
+      armStallTimer();
       reportProgress(receivedBytes);
     };
 
@@ -969,6 +1027,7 @@ export interface ReceiverOptions {
   onError?: (error: Error) => void;
   onChannelClose?: (hadActiveTransfer: boolean) => void;
   offerDecisionTimeoutMs?: number;
+  stallTimeoutMs?: number;
 }
 
 export interface PersistentReceiver {
@@ -992,13 +1051,47 @@ export function createReceiver(
     undefined;
   let cancelledOfferId: string | null = null;
   let queue: Promise<void> = Promise.resolve();
+  let stallTimer: ReturnType<typeof setTimeout> | null = null;
+  const stallTimeoutMs = options.stallTimeoutMs ?? DEFAULT_STALL_TIMEOUT_MS;
+
+  const clearStallTimer = () => {
+    if (stallTimer !== null) {
+      clearTimeout(stallTimer);
+      stallTimer = null;
+    }
+  };
 
   const resetActive = () => {
+    clearStallTimer();
     activeOffer = null;
     sink = null;
     hasher = null;
     receivedBytes = 0;
     reportProgress = () => undefined;
+  };
+
+  const armStallTimer = () => {
+    clearStallTimer();
+    if (!(stallTimeoutMs > 0 && Number.isFinite(stallTimeoutMs))) {
+      return;
+    }
+    stallTimer = setTimeout(() => {
+      stallTimer = null;
+      if (disposed || !activeOffer) return;
+      const offer = activeOffer;
+      const currentSink = sink;
+      cancelledOfferId = offer.id;
+      resetActive();
+      if (channel.readyState === "open") {
+        try {
+          sendControl(channel, { kind: "cancel", id: offer.id });
+        } catch {
+          // Kanal kapanmış olabilir
+        }
+      }
+      void currentSink?.abort().catch(() => undefined);
+      options.onError?.(new TransferStallError());
+    }, stallTimeoutMs);
   };
 
   const buildMeta = (offer: OfferFileMessage): FileMetadata => ({
@@ -1071,6 +1164,7 @@ export function createReceiver(
         );
         sendControl(channel, { kind: "accept", id: sanitizedOffer.id });
         reportProgress(0, true);
+        armStallTimer();
         return;
       }
 
@@ -1166,6 +1260,7 @@ export function createReceiver(
     hasher.update(chunk);
     await sink.write(chunk);
     receivedBytes += chunk.byteLength;
+    armStallTimer();
     reportProgress(receivedBytes);
   };
 

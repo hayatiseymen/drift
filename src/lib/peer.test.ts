@@ -1,8 +1,10 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   establishPeerConnection,
+  ICE_DISCONNECT_GRACE_MS,
   ICE_SERVERS,
   ICE_TIMEOUT_ERROR_MESSAGE,
+  watchPeerDisconnect,
   type DataChannelEventLike,
   type IceCandidateEventLike,
   type PeerConnectionLike,
@@ -295,5 +297,60 @@ describe("establishPeerConnection", () => {
 
     await expect(promise).rejects.toThrow("Diğer cihaz eşleşme tamamlanmadan ayrıldı.");
     expect(guestPc.closed).toBe(true);
+  });
+});
+
+describe("watchPeerDisconnect", () => {
+  it("iceConnectionState failed olunca hemen onDisconnect çağırır", () => {
+    const pc = new FakePeerConnection();
+    pc.connectionState = "connected";
+    pc.iceConnectionState = "connected";
+    const onDisconnect = vi.fn();
+
+    const stop = watchPeerDisconnect(pc, onDisconnect);
+    pc.iceConnectionState = "failed";
+    pc.oniceconnectionstatechange?.();
+
+    expect(onDisconnect).toHaveBeenCalledOnce();
+    stop();
+  });
+
+  it("iceConnectionState disconnected olup toparlanmazsa süre sonunda onDisconnect çağırır", async () => {
+    vi.useFakeTimers();
+    const pc = new FakePeerConnection();
+    pc.connectionState = "connected";
+    pc.iceConnectionState = "connected";
+    const onDisconnect = vi.fn();
+
+    const stop = watchPeerDisconnect(pc, onDisconnect, ICE_DISCONNECT_GRACE_MS);
+    pc.iceConnectionState = "disconnected";
+    pc.oniceconnectionstatechange?.();
+
+    await vi.advanceTimersByTimeAsync(ICE_DISCONNECT_GRACE_MS - 100);
+    expect(onDisconnect).not.toHaveBeenCalled();
+
+    await vi.advanceTimersByTimeAsync(100);
+    expect(onDisconnect).toHaveBeenCalledOnce();
+    stop();
+  });
+
+  it("disconnected sonrası süre dolmadan connected olursa kopma tetiklenmez", async () => {
+    vi.useFakeTimers();
+    const pc = new FakePeerConnection();
+    pc.connectionState = "connected";
+    pc.iceConnectionState = "connected";
+    const onDisconnect = vi.fn();
+
+    const stop = watchPeerDisconnect(pc, onDisconnect, 5_000);
+    pc.iceConnectionState = "disconnected";
+    pc.oniceconnectionstatechange?.();
+
+    await vi.advanceTimersByTimeAsync(2_000);
+    pc.iceConnectionState = "connected";
+    pc.oniceconnectionstatechange?.();
+
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(onDisconnect).not.toHaveBeenCalled();
+    stop();
   });
 });

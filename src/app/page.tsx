@@ -3,6 +3,7 @@
 import { useState, type FormEvent } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
+import { DriftLogo } from "@/components/DriftLogo";
 import { PrivacyModal } from "@/components/PrivacyModal";
 import {
   isValidRoomCode,
@@ -55,7 +56,10 @@ export default function HomePage() {
   return (
     <main className="mx-auto flex min-h-screen max-w-xl flex-col justify-center gap-6 px-4 py-12">
       <header className="space-y-2">
-        <h1 className="text-3xl font-semibold tracking-tight">Drift</h1>
+        <div className="flex items-center gap-3">
+          <DriftLogo size={32} className="shrink-0" />
+          <h1 className="text-3xl font-semibold tracking-tight">Drift</h1>
+        </div>
         <p className="text-sm text-neutral-600 dark:text-neutral-400">
           İki cihaz arasında dosyaları orijinal haliyle (kayıpsız), sunucuya
           uğramadan doğrudan aktarın.

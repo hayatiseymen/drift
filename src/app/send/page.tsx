@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import QRCode from "qrcode";
+import { DriftLogo } from "@/components/DriftLogo";
 import { FileIcon } from "@/components/FileIcon";
 import {
   formatBytes,
@@ -11,14 +12,30 @@ import {
   formatSpeed,
 } from "@/lib/format";
 import { generateId } from "@/lib/id";
-import { establishPeerConnection, type EstablishedPeer } from "@/lib/peer";
+import {
+  establishPeerConnection,
+  PEER_DISCONNECTED_ERROR_MESSAGE,
+  watchPeerDisconnect,
+  type EstablishedPeer,
+} from "@/lib/peer";
 import { generateRoomCode } from "@/lib/room-code";
 import { SignalingClient } from "@/lib/signaling-client";
 import {
   sendFileOverChannel,
+  TransferStallError,
   type TransferProgress,
   type TransferStatus,
 } from "@/lib/transfer";
+
+interface WakeLockSentinelLike {
+  release(): Promise<void>;
+}
+
+interface NavigatorWithWakeLock {
+  wakeLock?: {
+    request(type: "screen"): Promise<WakeLockSentinelLike>;
+  };
+}
 
 type ConnectionPhase =
   | "connecting-signaling"
@@ -64,7 +81,9 @@ export default function SendPage() {
     const abortController = new AbortController();
     let signaling: SignalingClient | null = null;
     let established: EstablishedPeer | null = null;
+    let stopWatchDisconnect: (() => void) | null = null;
     let disposed = false;
+    let disconnected = false;
 
     const code = generateRoomCode();
     const url = `${window.location.origin}/r/${code}`;
@@ -75,11 +94,16 @@ export default function SendPage() {
     setQueue([]);
     peerRef.current = null;
 
-    const onChannelClose = () => {
-      if (disposed) return;
+    const handleDisconnect = () => {
+      if (disposed || disconnected) return;
+      disconnected = true;
+      stopWatchDisconnect?.();
+      stopWatchDisconnect = null;
       activeAbortRef.current?.abort();
+      established?.close();
+      peerRef.current = null;
       setPhase("disconnected");
-      setErrorMessage("Karşı cihazla bağlantı kesildi.");
+      setErrorMessage(PEER_DISCONNECTED_ERROR_MESSAGE);
     };
 
     // React Strict Mode çift mount'unda ilk mount'un hemen WebSocket açıp kapatmasını önle
@@ -119,7 +143,11 @@ export default function SendPage() {
           }
 
           peerRef.current = established;
-          established.channel.addEventListener("close", onChannelClose);
+          established.channel.addEventListener("close", handleDisconnect);
+          stopWatchDisconnect = watchPeerDisconnect(
+            established.pc,
+            handleDisconnect,
+          );
           setPhase("connected");
         } catch (err) {
           if (disposed) return;
@@ -139,14 +167,75 @@ export default function SendPage() {
       clearTimeout(startTimer);
       abortController.abort();
       activeAbortRef.current?.abort();
+      stopWatchDisconnect?.();
       if (established) {
-        established.channel.removeEventListener("close", onChannelClose);
+        established.channel.removeEventListener("close", handleDisconnect);
         established.close();
       }
       signaling?.close();
       peerRef.current = null;
     };
   }, [sessionNonce]);
+
+  const isTransferActive = phase === "connected" && isSending;
+
+  // Aktif aktarım sırasında ekranı uyanık tut (Screen Wake Lock API)
+  useEffect(() => {
+    if (!isTransferActive) return;
+    const nav = navigator as unknown as NavigatorWithWakeLock;
+    if (!nav.wakeLock) return;
+
+    let released = false;
+    let sentinel: WakeLockSentinelLike | null = null;
+
+    const requestLock = async () => {
+      if (released || !nav.wakeLock) return;
+      try {
+        const lock = await nav.wakeLock.request("screen");
+        if (released) {
+          void lock.release().catch(() => undefined);
+          return;
+        }
+        sentinel = lock;
+      } catch {
+        // Desteklenmeyen veya izin verilmeyen ortamlarda sessizce atla
+      }
+    };
+
+    const onVisibilityChange = () => {
+      if (document.visibilityState === "visible" && sentinel === null) {
+        void requestLock();
+      } else if (document.visibilityState === "hidden") {
+        sentinel = null;
+      }
+    };
+
+    void requestLock();
+    document.addEventListener("visibilitychange", onVisibilityChange);
+
+    return () => {
+      released = true;
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+      const current = sentinel;
+      sentinel = null;
+      if (current) {
+        void current.release().catch(() => undefined);
+      }
+    };
+  }, [isTransferActive]);
+
+  // Aktif aktarım sürerken yanlışlıkla sekmeyi kapatmayı/yenilemeyi önle
+  useEffect(() => {
+    if (!isTransferActive) return;
+    const handleBeforeUnload = (e: BeforeUnloadEvent) => {
+      e.preventDefault();
+      e.returnValue = "";
+    };
+    window.addEventListener("beforeunload", handleBeforeUnload);
+    return () => {
+      window.removeEventListener("beforeunload", handleBeforeUnload);
+    };
+  }, [isTransferActive]);
 
   // QR kod çizimi
   useEffect(() => {
@@ -229,6 +318,13 @@ export default function SendPage() {
                 : it,
             ),
           );
+          if (err instanceof TransferStallError) {
+            peerRef.current?.close();
+            peerRef.current = null;
+            setPhase("disconnected");
+            setErrorMessage(err.message);
+            break;
+          }
           if (peerRef.current?.channel.readyState !== "open") {
             break;
           }
@@ -275,16 +371,25 @@ export default function SendPage() {
 
   return (
     <main className="mx-auto flex min-h-screen max-w-xl flex-col gap-6 px-4 py-8">
-      <header className="flex items-center justify-between">
-        <div>
-          <h1 className="text-2xl font-semibold tracking-tight">Dosya Gönder</h1>
-          <p className="text-xs text-neutral-500 dark:text-neutral-400">
-            Doğrudan cihazdan cihaza kayıpsız aktarım
-          </p>
+      <header className="flex items-center justify-between gap-3">
+        <div className="flex items-center gap-3">
+          <Link
+            href="/"
+            aria-label="Drift ana sayfasına dön"
+            className="shrink-0 rounded-lg transition hover:opacity-80"
+          >
+            <DriftLogo size={30} />
+          </Link>
+          <div>
+            <h1 className="text-2xl font-semibold tracking-tight">Dosya Gönder</h1>
+            <p className="text-xs text-neutral-500 dark:text-neutral-400">
+              Doğrudan cihazdan cihaza kayıpsız aktarım
+            </p>
+          </div>
         </div>
         <Link
           href="/"
-          className="rounded-lg border border-neutral-300 px-3 py-1.5 text-xs font-medium hover:bg-neutral-100 dark:border-neutral-700 dark:hover:bg-neutral-800"
+          className="shrink-0 rounded-lg border border-neutral-300 px-3 py-1.5 text-xs font-medium hover:bg-neutral-100 dark:border-neutral-700 dark:hover:bg-neutral-800"
         >
           Ana Sayfa
         </Link>
@@ -500,7 +605,7 @@ export default function SendPage() {
 
           {isSending && (
             <p className="text-xs text-neutral-500 dark:text-neutral-400">
-              Aktarım sürerken bu sekmeyi açık tutun.
+              Aktarım bitene kadar bu sekmeyi açık tutun.
             </p>
           )}
         </section>

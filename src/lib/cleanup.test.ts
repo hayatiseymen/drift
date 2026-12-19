@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   getFileKind,
   MEMORY_SINK_WARNING_TEXT,
@@ -6,7 +6,20 @@ import {
   shouldWarnMemoryMode,
 } from "./format";
 import { encodeControlMessage } from "./protocol";
-import { createReceiver, MemorySink, type DataChannelLike, type FileSink } from "./transfer";
+import {
+  createReceiver,
+  DEFAULT_STALL_TIMEOUT_MS,
+  MemorySink,
+  receiveFileOverChannel,
+  STALL_DISCONNECT_ERROR_MESSAGE,
+  TransferStallError,
+  type DataChannelLike,
+  type FileSink,
+} from "./transfer";
+
+afterEach(() => {
+  vi.useRealTimers();
+});
 
 class FakeChannel implements DataChannelLike {
   readyState: RTCDataChannelState = "open";
@@ -146,5 +159,96 @@ describe("yarım kalan aktarım temizliği", () => {
     expect(sink.isAborted).toBe(true);
     expect(sink.toUint8Array().byteLength).toBe(0);
     await expect(sink.write(new Uint8Array(1))).rejects.toThrow();
+  });
+});
+
+describe("aktarım duraksama zaman aşımı (stall timeout)", () => {
+  it("aktif aktarımda 12 sn yeni veri gelmezse sink abort edilir ve Bağlantı kesildi hatası verilir", async () => {
+    vi.useFakeTimers();
+    const channel = new FakeChannel();
+    const sink = new SpySink();
+    const onError = vi.fn();
+
+    const receiver = createReceiver(channel, {
+      onOffer: async () => sink,
+      onError,
+    });
+
+    channel.deliver(offerMsg("stall-1", 1024));
+    await vi.advanceTimersByTimeAsync(0);
+    channel.deliver(new Uint8Array(64).buffer);
+    await vi.advanceTimersByTimeAsync(0);
+
+    // 11.9 sn boyunca hata verilmemeli
+    await vi.advanceTimersByTimeAsync(DEFAULT_STALL_TIMEOUT_MS - 100);
+    expect(onError).not.toHaveBeenCalled();
+    expect(sink.aborted).toBe(0);
+
+    // 12 sn dolunca duraksama tetiklenmeli
+    await vi.advanceTimersByTimeAsync(100);
+    expect(sink.aborted).toBe(1);
+    expect(sink.closed).toBe(0);
+    expect(onError).toHaveBeenCalledOnce();
+    const err = onError.mock.calls[0]?.[0];
+    expect(err).toBeInstanceOf(TransferStallError);
+    expect((err as Error).message).toBe(STALL_DISCONNECT_ERROR_MESSAGE);
+    expect((err as Error).message).toContain("Bağlantı kesildi");
+    expect(channel.sent.some((m) => m.includes('"kind":"cancel"'))).toBe(true);
+
+    receiver.dispose();
+  });
+
+  it("yeni veri parçası geldikçe duraksama sayacı sıfırlanır", async () => {
+    vi.useFakeTimers();
+    const channel = new FakeChannel();
+    const sink = new MemorySink();
+    const onError = vi.fn();
+
+    const receiver = createReceiver(channel, {
+      stallTimeoutMs: 5_000,
+      onOffer: async () => sink,
+      onError,
+    });
+
+    channel.deliver(offerMsg("stall-reset", 100));
+    await vi.advanceTimersByTimeAsync(0);
+
+    // Her 4 sn'de bir parça gelsin -> zaman aşımı olmamalı
+    await vi.advanceTimersByTimeAsync(4_000);
+    channel.deliver(new Uint8Array(25).buffer);
+    await vi.advanceTimersByTimeAsync(4_000);
+    channel.deliver(new Uint8Array(25).buffer);
+    await vi.advanceTimersByTimeAsync(4_000);
+    expect(onError).not.toHaveBeenCalled();
+    expect(sink.isAborted).toBe(false);
+
+    // Sonrasında 5 sn boyunca veri gelmezse duraksama tetiklenip MemorySink temizlenmeli
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(onError).toHaveBeenCalledOnce();
+    expect(sink.isAborted).toBe(true);
+    expect(sink.toUint8Array().byteLength).toBe(0);
+
+    receiver.dispose();
+  });
+
+  it("receiveFileOverChannel duraksama zaman aşımında sink'i abort eder ve reddeder", async () => {
+    vi.useFakeTimers();
+    const channel = new FakeChannel();
+    const sink = new MemorySink();
+
+    const promise = receiveFileOverChannel(channel, {
+      stallTimeoutMs: 3_000,
+      onOffer: async () => sink,
+    });
+    const assertion = expect(promise).rejects.toThrow(TransferStallError);
+
+    channel.deliver(offerMsg("oneshot-stall", 512));
+    await vi.advanceTimersByTimeAsync(0);
+    channel.deliver(new Uint8Array(32).buffer);
+    await vi.advanceTimersByTimeAsync(3_000);
+
+    await assertion;
+    expect(sink.isAborted).toBe(true);
+    expect(sink.toUint8Array().byteLength).toBe(0);
   });
 });
