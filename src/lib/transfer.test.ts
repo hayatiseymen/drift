@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { CHUNK_SIZE, encodeControlMessage } from "./protocol";
 import {
+  createReceiver,
   MemorySink,
   receiveFileOverChannel,
   sanitizeFileName,
@@ -8,6 +9,7 @@ import {
   sendFileOverChannel,
   type DataChannelLike,
   type FileSink,
+  type ReceiveTransferResult,
   type TransferProgress,
 } from "./transfer";
 
@@ -536,5 +538,158 @@ describe("transfer", () => {
 });
 
 afterEach(() => {
+  vi.useRealTimers();
   vi.restoreAllMocks();
+});
+
+function makeBytes(length: number, seed = 17): Uint8Array<ArrayBuffer> {
+  const bytes = new Uint8Array(length);
+  for (let i = 0; i < length; i++) {
+    bytes[i] = (i * seed + 7) % 256;
+  }
+  return bytes;
+}
+
+describe("createReceiver ve zaman aşımları", () => {
+  it("ardışık iki dosyayı kalıcı dinleyici ile alır ve doğrular", async () => {
+    const [senderCh, receiverCh] = createConnectedChannels();
+    const sinks = new Map<string, MemorySink>();
+    const results: ReceiveTransferResult[] = [];
+
+    const receiver = createReceiver(receiverCh, {
+      onOffer: async (offer) => {
+        const sink = new MemorySink();
+        sinks.set(offer.id, sink);
+        return sink;
+      },
+      onResult: (res) => {
+        results.push(res);
+      },
+    });
+
+    const data1 = makeBytes(CHUNK_SIZE * 2 + 17, 3);
+    const data2 = makeBytes(CHUNK_SIZE + 9, 19);
+
+    const send1 = await sendFileOverChannel(senderCh, new Blob([data1]), {
+      id: "multi-1",
+      name: "birinci.bin",
+    });
+    const send2 = await sendFileOverChannel(senderCh, new Blob([data2]), {
+      id: "multi-2",
+      name: "ikinci.bin",
+    });
+
+    receiver.dispose();
+
+    expect(send1.status).toBe("verified");
+    expect(send2.status).toBe("verified");
+    expect(results).toHaveLength(2);
+    expect(results[0]?.status).toBe("verified");
+    expect(results[1]?.status).toBe("verified");
+    expect(sinks.get("multi-1")?.toUint8Array()).toEqual(data1);
+    expect(sinks.get("multi-2")?.toUint8Array()).toEqual(data2);
+  });
+
+  it("ilk dosya reddedilse bile sıradaki dosyayı alır ve doğrular", async () => {
+    const [senderCh, receiverCh] = createConnectedChannels();
+    const sinks = new Map<string, MemorySink>();
+    const results: ReceiveTransferResult[] = [];
+
+    const receiver = createReceiver(receiverCh, {
+      onOffer: async (offer) => {
+        if (offer.id === "rej-1") {
+          return null;
+        }
+        const sink = new MemorySink();
+        sinks.set(offer.id, sink);
+        return sink;
+      },
+      onResult: (res) => {
+        results.push(res);
+      },
+    });
+
+    const data1 = makeBytes(128, 1);
+    const data2 = makeBytes(CHUNK_SIZE + 5, 7);
+
+    const send1 = await sendFileOverChannel(senderCh, new Blob([data1]), {
+      id: "rej-1",
+      name: "istemiyorum.bin",
+    });
+    const send2 = await sendFileOverChannel(senderCh, new Blob([data2]), {
+      id: "acc-2",
+      name: "istiyorum.bin",
+    });
+
+    receiver.dispose();
+
+    expect(send1.status).toBe("rejected");
+    expect(send2.status).toBe("verified");
+    expect(results.map((r) => r.status)).toEqual(["rejected", "verified"]);
+    expect(sinks.get("acc-2")?.toUint8Array()).toEqual(data2);
+  });
+
+  it("alıcı teklife yanıt vermezse gönderen acceptTimeoutMs ile zaman aşımına uğrar", async () => {
+    vi.useFakeTimers();
+    const [senderCh] = createConnectedChannels();
+
+    const sendPromise = sendFileOverChannel(senderCh, new Blob([makeBytes(32)]), {
+      id: "timeout-accept",
+      name: "bekle.bin",
+      acceptTimeoutMs: 500,
+    });
+    const assertion = expect(sendPromise).rejects.toThrow("zamanında yanıt vermedi");
+
+    await vi.advanceTimersByTimeAsync(500);
+    await assertion;
+  });
+
+  it("alıcı result göndermezse gönderen resultTimeoutMs ile zaman aşımına uğrar", async () => {
+    vi.useFakeTimers();
+    const [senderCh, receiverCh] = createConnectedChannels();
+
+    // Sadece accept gönderen, result göndermeyen sahte alıcı
+    receiverCh.addEventListener("message", (ev) => {
+      if (typeof ev.data === "string" && ev.data.includes("offer-file")) {
+        receiverCh.send(
+          encodeControlMessage({ kind: "accept", id: "timeout-result" }),
+        );
+      }
+    });
+
+    const sendPromise = sendFileOverChannel(senderCh, new Blob([makeBytes(64)]), {
+      id: "timeout-result",
+      name: "sonuc-yok.bin",
+      resultTimeoutMs: 500,
+    });
+    const assertion = expect(sendPromise).rejects.toThrow("doğrulama sonucunu");
+
+    await vi.advanceTimersByTimeAsync(500);
+    await assertion;
+  });
+
+  it("alıcı onOffer zaman aşımına uğrayınca otomatik reject gönderir", async () => {
+    vi.useFakeTimers();
+    const [senderCh, receiverCh] = createConnectedChannels();
+    const results: ReceiveTransferResult[] = [];
+
+    const receiver = createReceiver(receiverCh, {
+      offerDecisionTimeoutMs: 400,
+      onOffer: () => new Promise<FileSink | null>(() => undefined),
+      onResult: (res) => results.push(res),
+    });
+
+    const sendPromise = sendFileOverChannel(senderCh, new Blob([makeBytes(64)]), {
+      id: "offer-timeout",
+      name: "kararsiz.bin",
+      acceptTimeoutMs: 5000,
+    });
+
+    await vi.advanceTimersByTimeAsync(400);
+    const sendResult = await sendPromise;
+    receiver.dispose();
+
+    expect(sendResult.status).toBe("rejected");
+    expect(results[0]?.status).toBe("rejected");
+  });
 });

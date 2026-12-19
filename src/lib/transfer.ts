@@ -1,5 +1,6 @@
 import { chunkFile } from "./chunker";
 import { createSha256Hasher, type StreamingHasher } from "./hasher";
+import { generateId } from "./id";
 import {
   CHUNK_SIZE,
   decodeControlMessage,
@@ -73,6 +74,10 @@ export interface DataChannelLike {
 const MAX_FILENAME_LENGTH = 255;
 const FALLBACK_FILENAME = "dosya";
 const PROGRESS_THROTTLE_MS = 100;
+
+export const DEFAULT_ACCEPT_TIMEOUT_MS = 60_000;
+export const DEFAULT_RESULT_TIMEOUT_MS = 60_000;
+export const DEFAULT_OFFER_DECISION_TIMEOUT_MS = 60_000;
 
 export function sanitizeFileName(rawName: string): string {
   const segments = rawName.split(/[/\\]+/).filter((s) => s.length > 0);
@@ -348,6 +353,8 @@ export interface SendFileOptions {
   chunkSize?: number;
   highWaterMark?: number;
   lowWaterMark?: number;
+  acceptTimeoutMs?: number;
+  resultTimeoutMs?: number;
   signal?: AbortSignal;
   onProgress?: (progress: TransferProgress) => void;
 }
@@ -362,13 +369,15 @@ export async function sendFileOverChannel(
   }
 
   const fileLike = file as Partial<File>;
-  const id = options.id ?? globalThis.crypto.randomUUID();
+  const id = options.id ?? generateId();
   const name = options.name ?? fileLike.name ?? "dosya";
   const type = options.type ?? file.type ?? "";
   const lastModified = options.lastModified ?? fileLike.lastModified ?? Date.now();
   const chunkSize = options.chunkSize ?? CHUNK_SIZE;
   const highWaterMark = options.highWaterMark ?? HIGH_WATER_MARK;
   const lowWaterMark = options.lowWaterMark ?? LOW_WATER_MARK;
+  const acceptTimeoutMs = options.acceptTimeoutMs ?? DEFAULT_ACCEPT_TIMEOUT_MS;
+  const resultTimeoutMs = options.resultTimeoutMs ?? DEFAULT_RESULT_TIMEOUT_MS;
 
   let peerCancelled = false;
   let channelClosed = false;
@@ -422,7 +431,10 @@ export async function sendFileOverChannel(
     }
   };
 
-  const waitNextControl = (): Promise<ControlMessage> => {
+  const waitNextControl = (
+    timeoutMs: number,
+    timeoutMessage: string,
+  ): Promise<ControlMessage> => {
     const queued = bufferedMessages.shift();
     if (queued) {
       return Promise.resolve(queued);
@@ -434,18 +446,44 @@ export async function sendFileOverChannel(
       return Promise.reject(new DOMException("Aktarım iptal edildi.", "AbortError"));
     }
     return new Promise<ControlMessage>((resolve, reject) => {
-      const onAbort = () => {
+      let timer: ReturnType<typeof setTimeout> | null = null;
+
+      const clearWait = () => {
+        if (timer !== null) {
+          clearTimeout(timer);
+          timer = null;
+        }
+        options.signal?.removeEventListener("abort", onAbort);
         waitingResolver = null;
         waitingRejecter = null;
+      };
+
+      const onAbort = () => {
+        clearWait();
         reject(new DOMException("Aktarım iptal edildi.", "AbortError"));
       };
+
+      if (timeoutMs > 0 && Number.isFinite(timeoutMs)) {
+        timer = setTimeout(() => {
+          clearWait();
+          if (channel.readyState === "open") {
+            try {
+              sendControl(channel, { kind: "cancel", id });
+            } catch {
+              // Kanal zaten kapanmış olabilir
+            }
+          }
+          reject(new Error(timeoutMessage));
+        }, timeoutMs);
+      }
+
       options.signal?.addEventListener("abort", onAbort, { once: true });
       waitingResolver = (msg) => {
-        options.signal?.removeEventListener("abort", onAbort);
+        clearWait();
         resolve(msg);
       };
       waitingRejecter = (err) => {
-        options.signal?.removeEventListener("abort", onAbort);
+        clearWait();
         reject(err);
       };
     });
@@ -468,7 +506,10 @@ export async function sendFileOverChannel(
       lastModified,
     });
 
-    const decision = await waitNextControl();
+    const decision = await waitNextControl(
+      acceptTimeoutMs,
+      "Alıcı dosya teklifine zamanında yanıt vermedi.",
+    );
     if (decision.kind === "reject") {
       return {
         id,
@@ -545,7 +586,10 @@ export async function sendFileOverChannel(
     const sha256 = hasher.digestHex();
     sendControl(channel, { kind: "file-end", id, sha256 });
 
-    const finalMsg = await waitNextControl();
+    const finalMsg = await waitNextControl(
+      resultTimeoutMs,
+      "Alıcı doğrulama sonucunu zamanında göndermedi.",
+    );
     const durationMs = Math.max(performance.now() - transferStartMs, 1);
     const bytesPerSecond = transferredBytes / (durationMs / 1000);
 
@@ -600,7 +644,44 @@ export async function sendFileOverChannel(
 export interface ReceiveFileOptions {
   onOffer: (offer: OfferFileMessage) => Promise<FileSink | null>;
   onProgress?: (progress: TransferProgress) => void;
+  offerDecisionTimeoutMs?: number;
   signal?: AbortSignal;
+}
+
+function awaitOfferWithTimeout(
+  onOffer: (offer: OfferFileMessage) => Promise<FileSink | null>,
+  offer: OfferFileMessage,
+  timeoutMs: number,
+): Promise<FileSink | null> {
+  if (!(timeoutMs > 0 && Number.isFinite(timeoutMs))) {
+    return onOffer(offer);
+  }
+
+  return new Promise<FileSink | null>((resolve, reject) => {
+    let timedOut = false;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      resolve(null);
+    }, timeoutMs);
+
+    onOffer(offer).then(
+      (chosenSink) => {
+        clearTimeout(timer);
+        if (timedOut) {
+          void chosenSink?.abort().catch(() => undefined);
+          return;
+        }
+        resolve(chosenSink);
+      },
+      (err: unknown) => {
+        clearTimeout(timer);
+        if (timedOut) {
+          return;
+        }
+        reject(err);
+      },
+    );
+  });
 }
 
 async function normalizeBinaryPayload(data: unknown): Promise<Uint8Array | null> {
@@ -678,7 +759,13 @@ export function receiveFileOverChannel(
             name: sanitizeFileName(msg.name),
           };
           activeOffer = sanitizedOffer;
-          const chosenSink = await options.onOffer(sanitizedOffer);
+          const offerTimeoutMs =
+            options.offerDecisionTimeoutMs ?? DEFAULT_OFFER_DECISION_TIMEOUT_MS;
+          const chosenSink = await awaitOfferWithTimeout(
+            options.onOffer,
+            sanitizedOffer,
+            offerTimeoutMs,
+          );
           if (settled) {
             await chosenSink?.abort();
             return;
@@ -872,4 +959,304 @@ export function receiveFileOverChannel(
       onAbort();
     }
   });
+}
+
+
+export interface ReceiverOptions {
+  onOffer: (offer: OfferFileMessage) => Promise<FileSink | null>;
+  onProgress?: (offerId: string, progress: TransferProgress) => void;
+  onResult?: (result: ReceiveTransferResult) => void;
+  onError?: (error: Error) => void;
+  onChannelClose?: (hadActiveTransfer: boolean) => void;
+  offerDecisionTimeoutMs?: number;
+}
+
+export interface PersistentReceiver {
+  cancelCurrent(): void;
+  dispose(): void;
+}
+
+export function createReceiver(
+  channel: DataChannelLike,
+  options: ReceiverOptions,
+): PersistentReceiver {
+  channel.binaryType = "arraybuffer";
+
+  let disposed = false;
+  let activeOffer: OfferFileMessage | null = null;
+  let sink: FileSink | null = null;
+  let hasher: StreamingHasher | null = null;
+  let receivedBytes = 0;
+  let transferStartMs = performance.now();
+  let reportProgress: (transferredBytes: number, force?: boolean) => void = () =>
+    undefined;
+  let cancelledOfferId: string | null = null;
+  let queue: Promise<void> = Promise.resolve();
+
+  const resetActive = () => {
+    activeOffer = null;
+    sink = null;
+    hasher = null;
+    receivedBytes = 0;
+    reportProgress = () => undefined;
+  };
+
+  const buildMeta = (offer: OfferFileMessage): FileMetadata => ({
+    id: offer.id,
+    name: offer.name,
+    size: offer.size,
+    type: offer.type,
+    lastModified: offer.lastModified,
+  });
+
+  const handleMessage = async (data: unknown): Promise<void> => {
+    if (disposed) return;
+
+    if (typeof data === "string") {
+      const msg = decodeControlMessage(data);
+
+      if (msg.kind === "offer-file") {
+        if (activeOffer !== null) {
+          throw new Error("Zaten etkin bir dosya aktarımı var.");
+        }
+        cancelledOfferId = null;
+        const sanitizedOffer: OfferFileMessage = {
+          ...msg,
+          name: sanitizeFileName(msg.name),
+        };
+        activeOffer = sanitizedOffer;
+
+        const offerTimeoutMs =
+          options.offerDecisionTimeoutMs ?? DEFAULT_OFFER_DECISION_TIMEOUT_MS;
+        const chosenSink = await awaitOfferWithTimeout(
+          options.onOffer,
+          sanitizedOffer,
+          offerTimeoutMs,
+        );
+
+        // Kullanıcı bekleme sırasında iptal ettiyse veya alıcı kapatıldıysa
+        if (disposed || activeOffer?.id !== sanitizedOffer.id) {
+          await chosenSink?.abort();
+          return;
+        }
+
+        if (chosenSink === null) {
+          if (channel.readyState === "open") {
+            sendControl(channel, { kind: "reject", id: sanitizedOffer.id });
+          }
+          const metadata = buildMeta(sanitizedOffer);
+          resetActive();
+          options.onResult?.({
+            id: sanitizedOffer.id,
+            status: "rejected",
+            metadata,
+            expectedSha256: null,
+            actualSha256: null,
+            bytesTransferred: 0,
+            durationMs: 0,
+            bytesPerSecond: 0,
+          });
+          return;
+        }
+
+        sink = chosenSink;
+        hasher = await createSha256Hasher();
+        transferStartMs = performance.now();
+        reportProgress = createProgressReporter(
+          options.onProgress
+            ? (progress) => options.onProgress?.(sanitizedOffer.id, progress)
+            : undefined,
+          sanitizedOffer.size,
+          transferStartMs,
+        );
+        sendControl(channel, { kind: "accept", id: sanitizedOffer.id });
+        reportProgress(0, true);
+        return;
+      }
+
+      if (msg.kind === "cancel") {
+        if (activeOffer && msg.id === activeOffer.id) {
+          const offer = activeOffer;
+          const currentSink = sink;
+          const bytes = receivedBytes;
+          const durationMs = Math.max(performance.now() - transferStartMs, 1);
+          resetActive();
+          await currentSink?.abort();
+          options.onResult?.({
+            id: offer.id,
+            status: "cancelled",
+            metadata: buildMeta(offer),
+            expectedSha256: null,
+            actualSha256: null,
+            bytesTransferred: bytes,
+            durationMs,
+            bytesPerSecond: 0,
+          });
+        }
+        return;
+      }
+
+      if (msg.kind === "file-end") {
+        if (cancelledOfferId === msg.id) {
+          return;
+        }
+        if (!activeOffer || msg.id !== activeOffer.id || !sink || !hasher) {
+          throw new Error("Beklenmeyen file-end mesajı alındı.");
+        }
+
+        if (receivedBytes !== activeOffer.size) {
+          throw new Error(
+            `Alınan dosya boyutu uyuşmuyor (${receivedBytes} / ${activeOffer.size} bayt).`,
+          );
+        }
+
+        const offer = activeOffer;
+        const currentSink = sink;
+        const actualSha256 = hasher.digestHex();
+        const ok = actualSha256 === msg.sha256;
+        const bytes = receivedBytes;
+        const durationMs = Math.max(performance.now() - transferStartMs, 1);
+        const bytesPerSecond = bytes / (durationMs / 1000);
+
+        if (ok) {
+          await currentSink.close();
+        } else {
+          await currentSink.abort();
+        }
+
+        sendControl(channel, { kind: "result", id: offer.id, ok });
+        resetActive();
+
+        options.onResult?.({
+          id: offer.id,
+          status: ok ? "verified" : "corrupted",
+          metadata: buildMeta(offer),
+          expectedSha256: msg.sha256,
+          actualSha256,
+          bytesTransferred: bytes,
+          durationMs,
+          bytesPerSecond,
+        });
+        return;
+      }
+
+      return;
+    }
+
+    // Yerel iptal sonrası yolda kalmış ikili parçaları yok say
+    if (cancelledOfferId !== null && activeOffer === null) {
+      return;
+    }
+
+    if (!activeOffer || !sink || !hasher) {
+      throw new Error("Kabul edilmemiş aktarım için ikili veri alındı.");
+    }
+
+    const chunk = await normalizeBinaryPayload(data);
+    if (!chunk) {
+      throw new Error("Desteklenmeyen veri kanalı mesaj türü.");
+    }
+
+    if (receivedBytes + chunk.byteLength > activeOffer.size) {
+      throw new Error(
+        `Beklenenden fazla veri alındı (${receivedBytes + chunk.byteLength} > ${activeOffer.size} bayt).`,
+      );
+    }
+
+    hasher.update(chunk);
+    await sink.write(chunk);
+    receivedBytes += chunk.byteLength;
+    reportProgress(receivedBytes);
+  };
+
+  const onMessage = (event: MessageEvent) => {
+    queue = queue
+      .then(() => handleMessage(event.data))
+      .catch((err: unknown) => {
+        if (disposed) return;
+        const error =
+          err instanceof Error ? err : new Error("Alıcı işleme hatası.");
+        if (activeOffer && channel.readyState === "open") {
+          try {
+            sendControl(channel, { kind: "cancel", id: activeOffer.id });
+          } catch {
+            // Kanal kapanmış olabilir
+          }
+        }
+        const currentSink = sink;
+        resetActive();
+        void currentSink?.abort().catch(() => undefined);
+        options.onError?.(error);
+      });
+  };
+
+  const cleanupListeners = () => {
+    channel.removeEventListener("message", onMessage);
+    channel.removeEventListener("close", onClose);
+    channel.removeEventListener("error", onError);
+  };
+
+  const onClose = () => {
+    if (disposed) return;
+    const hadActive = activeOffer !== null;
+    const currentSink = sink;
+    resetActive();
+    disposed = true;
+    cleanupListeners();
+    void currentSink?.abort().catch(() => undefined);
+    if (hadActive) {
+      options.onError?.(new Error("Bağlantı aktarım tamamlanmadan koptu."));
+    }
+    options.onChannelClose?.(hadActive);
+  };
+
+  const onError = () => {
+    if (disposed) return;
+    const currentSink = sink;
+    resetActive();
+    void currentSink?.abort().catch(() => undefined);
+    options.onError?.(new Error("Veri kanalında hata oluştu."));
+  };
+
+  channel.addEventListener("message", onMessage);
+  channel.addEventListener("close", onClose);
+  channel.addEventListener("error", onError);
+
+  return {
+    cancelCurrent() {
+      if (disposed || !activeOffer) return;
+      const offer = activeOffer;
+      const currentSink = sink;
+      const bytes = receivedBytes;
+      const durationMs = Math.max(performance.now() - transferStartMs, 1);
+      cancelledOfferId = offer.id;
+      resetActive();
+      if (channel.readyState === "open") {
+        try {
+          sendControl(channel, { kind: "cancel", id: offer.id });
+        } catch {
+          // Kanal kapanmış olabilir
+        }
+      }
+      void currentSink?.abort().catch(() => undefined);
+      options.onResult?.({
+        id: offer.id,
+        status: "cancelled",
+        metadata: buildMeta(offer),
+        expectedSha256: null,
+        actualSha256: null,
+        bytesTransferred: bytes,
+        durationMs,
+        bytesPerSecond: 0,
+      });
+    },
+    dispose() {
+      if (disposed) return;
+      disposed = true;
+      cleanupListeners();
+      const currentSink = sink;
+      resetActive();
+      void currentSink?.abort().catch(() => undefined);
+    },
+  };
 }

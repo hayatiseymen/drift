@@ -1,31 +1,131 @@
+"use client";
+
+import { useState, type FormEvent } from "react";
 import Link from "next/link";
+import { useRouter } from "next/navigation";
+import {
+  isValidRoomCode,
+  normalizeRoomCode,
+  ROOM_CODE_ALPHABET,
+  ROOM_CODE_LENGTH,
+} from "@/lib/room-code";
+
+const ALLOWED_CHARS = new Set(ROOM_CODE_ALPHABET.split(""));
 
 export default function HomePage() {
+  const router = useRouter();
+  const [codeInput, setCodeInput] = useState("");
+  const [codeError, setCodeError] = useState<string | null>(null);
+
+  const handleCodeChange = (raw: string) => {
+    const normalized = raw.toUpperCase();
+    let filtered = "";
+    let rejectedChar = false;
+
+    for (const ch of normalized) {
+      if (ch === " " || ch === "-") continue;
+      if (ALLOWED_CHARS.has(ch)) {
+        filtered += ch;
+      } else {
+        rejectedChar = true;
+      }
+    }
+
+    setCodeInput(filtered.slice(0, ROOM_CODE_LENGTH));
+    if (rejectedChar) {
+      setCodeError("0, O, 1, I, L karakterleri oda kodlarında kullanılmaz.");
+    } else {
+      setCodeError(null);
+    }
+  };
+
+  const handleSubmit = (event: FormEvent) => {
+    event.preventDefault();
+    const code = normalizeRoomCode(codeInput);
+    if (!isValidRoomCode(code)) {
+      setCodeError("Lütfen 6 karakterli geçerli bir oda kodu girin.");
+      return;
+    }
+    setCodeError(null);
+    router.push(`/r/${code}`);
+  };
+
   return (
     <main className="mx-auto flex min-h-screen max-w-xl flex-col justify-center gap-6 px-4 py-12">
       <header className="space-y-2">
         <h1 className="text-3xl font-semibold tracking-tight">Drift</h1>
         <p className="text-sm text-neutral-600 dark:text-neutral-400">
-          İki cihaz arasında dosyaları orijinal haliyle, sunucuya uğramadan
-          doğrudan aktarın.
+          İki cihaz arasında dosyaları orijinal haliyle (kayıpsız), sunucuya
+          uğramadan doğrudan aktarın.
         </p>
       </header>
 
-      <section className="rounded-xl border border-neutral-200 p-5 dark:border-neutral-800">
-        <h2 className="text-base font-medium">Geliştirme Aşaması</h2>
-        <p className="mt-1 text-sm text-neutral-600 dark:text-neutral-400">
-          Görev 1 kapsamında yerel WebRTC veri kanalı aktarımı ve SHA-256
-          doğrulama test sayfası hazır.
-        </p>
-        <div className="mt-4">
+      <div className="grid gap-4 sm:grid-cols-2">
+        <section className="flex flex-col justify-between rounded-xl border border-neutral-200 p-5 dark:border-neutral-800">
+          <div className="space-y-1.5">
+            <h2 className="text-lg font-medium">Dosya Gönder</h2>
+            <p className="text-sm text-neutral-600 dark:text-neutral-400">
+              6 karakterli oda kodu ve QR oluşturun, dosyaları seçip doğrudan
+              gönderin.
+            </p>
+          </div>
           <Link
-            href="/dev/loopback"
-            className="inline-flex items-center justify-center rounded-lg bg-neutral-900 px-4 py-2.5 text-sm font-medium text-white transition hover:bg-neutral-700 dark:bg-neutral-100 dark:text-neutral-900 dark:hover:bg-neutral-300"
+            href="/send"
+            className="mt-5 inline-flex items-center justify-center rounded-lg bg-neutral-900 px-4 py-2.5 text-sm font-medium text-white transition hover:bg-neutral-700 dark:bg-neutral-100 dark:text-neutral-900 dark:hover:bg-neutral-300"
           >
-            Yerel Aktarım Testini Aç (/dev/loopback)
+            Gönderici Başlat
           </Link>
-        </div>
-      </section>
+        </section>
+
+        <section className="flex flex-col justify-between rounded-xl border border-neutral-200 p-5 dark:border-neutral-800">
+          <div className="space-y-1.5">
+            <h2 className="text-lg font-medium">Dosya Al</h2>
+            <p className="text-sm text-neutral-600 dark:text-neutral-400">
+              Göndericinin ekranındaki 6 karakterli kodu yazın veya QR kodu
+              kamerayla okutun.
+            </p>
+          </div>
+
+          <form onSubmit={handleSubmit} className="mt-4 space-y-2.5">
+            <input
+              type="text"
+              inputMode="text"
+              autoCapitalize="characters"
+              autoComplete="off"
+              autoCorrect="off"
+              spellCheck={false}
+              maxLength={ROOM_CODE_LENGTH}
+              value={codeInput}
+              onChange={(e) => handleCodeChange(e.target.value)}
+              placeholder="Örn: A7K9M2"
+              aria-label="6 karakterli oda kodu"
+              className="w-full rounded-lg border border-neutral-300 bg-transparent px-3 py-2 text-center font-mono text-lg tracking-[0.25em] uppercase outline-none focus:border-neutral-900 dark:border-neutral-700 dark:focus:border-neutral-200"
+            />
+            {codeError && (
+              <p className="text-xs text-red-600 dark:text-red-400">
+                {codeError}
+              </p>
+            )}
+            <button
+              type="submit"
+              disabled={codeInput.length !== ROOM_CODE_LENGTH}
+              className="w-full rounded-lg border border-neutral-900 px-4 py-2.5 text-sm font-medium transition hover:bg-neutral-900 hover:text-white disabled:cursor-not-allowed disabled:opacity-40 dark:border-neutral-200 dark:hover:bg-neutral-100 dark:hover:text-neutral-900"
+            >
+              Odaya Katıl
+            </button>
+          </form>
+        </section>
+      </div>
+
+      <footer className="flex items-center justify-between pt-2 text-xs text-neutral-500 dark:text-neutral-500">
+        <span>Aynı ağda doğrudan WebRTC aktarımı (v1)</span>
+        <Link
+          href="/dev/loopback"
+          className="underline decoration-neutral-400 underline-offset-2 hover:text-neutral-800 dark:hover:text-neutral-300"
+        >
+          Yerel test
+        </Link>
+      </footer>
     </main>
   );
 }
