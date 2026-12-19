@@ -1,8 +1,12 @@
-import { isValidRoomCode, normalizeRoomCode } from "../src/lib/room-code";
+import { SlidingWindowRateLimiter } from "./rate-limit";
+import { isValidRoomCode, normalizeRoomCode } from "./room-code";
 
 export const ROOM_TTL_MS = 10 * 60 * 1000; // 10 dakika
 export const MAX_ROOM_SIZE = 2;
 export const MAX_MESSAGE_BYTES = 64 * 1024; // 64 KiB
+export const RATE_LIMIT_WINDOW_MS = 60 * 1000;
+export const JOIN_LIMIT_PER_WINDOW = 20;
+export const CREATE_LIMIT_PER_WINDOW = 10;
 
 export type SignalingErrorReason =
   | "invalid-message"
@@ -11,7 +15,8 @@ export type SignalingErrorReason =
   | "not-found"
   | "room-full"
   | "expired"
-  | "not-in-room";
+  | "not-in-room"
+  | "RATE_LIMITED";
 
 export type RoomRole = "host" | "guest";
 
@@ -22,6 +27,9 @@ export interface SignalingClientLike {
 export interface RoomManagerOptions {
   ttlMs?: number;
   now?: () => number;
+  joinLimit?: number;
+  createLimit?: number;
+  rateLimitWindowMs?: number;
 }
 
 interface RoomState {
@@ -45,8 +53,12 @@ function sendError(
   client: SignalingClientLike,
   reason: SignalingErrorReason,
   code?: string,
+  extra: Record<string, unknown> = {},
 ): void {
-  sendJson(client, code ? { type: "error", code, reason } : { type: "error", reason });
+  sendJson(
+    client,
+    code ? { type: "error", code, reason, ...extra } : { type: "error", reason, ...extra },
+  );
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -59,10 +71,23 @@ export class RoomManager {
   private readonly expiredCodes = new Map<string, number>();
   private readonly ttlMs: number;
   private readonly now: () => number;
+  private readonly joinLimiter: SlidingWindowRateLimiter;
+  private readonly createLimiter: SlidingWindowRateLimiter;
 
   constructor(options: RoomManagerOptions = {}) {
     this.ttlMs = options.ttlMs ?? ROOM_TTL_MS;
     this.now = options.now ?? (() => Date.now());
+    const windowMs = options.rateLimitWindowMs ?? RATE_LIMIT_WINDOW_MS;
+    this.joinLimiter = new SlidingWindowRateLimiter(
+      options.joinLimit ?? JOIN_LIMIT_PER_WINDOW,
+      windowMs,
+      this.now,
+    );
+    this.createLimiter = new SlidingWindowRateLimiter(
+      options.createLimit ?? CREATE_LIMIT_PER_WINDOW,
+      windowMs,
+      this.now,
+    );
   }
 
   get roomCount(): number {
@@ -71,6 +96,8 @@ export class RoomManager {
 
   pruneExpired(): void {
     const current = this.now();
+    this.joinLimiter.prune();
+    this.createLimiter.prune();
     for (const [code, room] of this.rooms.entries()) {
       if (room.expiresAt <= current) {
         if (room.host) {
@@ -93,7 +120,10 @@ export class RoomManager {
     }
   }
 
-  handleMessage(client: SignalingClientLike, rawMessage: string): void {
+  /**
+   * `clientIp` verilirse `join` / `create` istekleri IP başına hız sınırına tabi olur.
+   */
+  handleMessage(client: SignalingClientLike, rawMessage: string, clientIp?: string): void {
     const byteLength = Buffer.byteLength(rawMessage, "utf8");
     if (byteLength > MAX_MESSAGE_BYTES) {
       sendError(client, "message-too-large");
@@ -124,9 +154,13 @@ export class RoomManager {
     this.pruneExpired();
 
     switch (type) {
-      case "join":
+      case "join": {
+        if (clientIp !== undefined && !this.checkRateLimit(client, clientIp, rawCode, parsed.create === true)) {
+          return;
+        }
         this.handleJoin(client, rawCode, parsed.create === true);
         return;
+      }
       case "leave":
         this.handleLeave(client, rawCode);
         return;
@@ -146,6 +180,27 @@ export class RoomManager {
       return;
     }
     this.removeClientFromRoom(client, code);
+  }
+
+  private checkRateLimit(
+    client: SignalingClientLike,
+    clientIp: string,
+    code: string,
+    create: boolean,
+  ): boolean {
+    // Oda oluşturma hem `create` hem de `join` sayılır; böylece join limiti de aşılamaz.
+    const results = [this.joinLimiter.hit(clientIp)];
+    if (create) {
+      results.push(this.createLimiter.hit(clientIp));
+    }
+    const blocked = results.find((r) => !r.allowed);
+    if (!blocked) {
+      return true;
+    }
+    sendError(client, "RATE_LIMITED", code, {
+      retryAfterSec: Math.max(1, Math.ceil(blocked.retryAfterMs / 1000)),
+    });
+    return false;
   }
 
   private handleJoin(

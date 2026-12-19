@@ -2,12 +2,14 @@
 
 import { use, useEffect, useRef, useState } from "react";
 import Link from "next/link";
+import { FileIcon } from "@/components/FileIcon";
 import {
   formatBytes,
   formatEta,
   formatRoomCodeDisplay,
   formatSpeed,
-  LARGE_FILE_WARNING_BYTES,
+  MEMORY_SINK_WARNING_TEXT,
+  shouldWarnMemoryMode,
 } from "@/lib/format";
 import { establishPeerConnection, type EstablishedPeer } from "@/lib/peer";
 import type { OfferFileMessage } from "@/lib/protocol";
@@ -42,6 +44,21 @@ interface ActiveTransferState {
   name: string;
   size: number;
   progress: TransferProgress | null;
+}
+
+interface ActiveSinkRef {
+  id: string;
+  sink: FileSink;
+  isMemory: boolean;
+}
+
+/** Açık kalan FileSystemWritableFileStream'i abort eder, bellek tamponlarını bırakır. */
+function releaseActiveSink(ref: { current: ActiveSinkRef | null }): void {
+  const current = ref.current;
+  ref.current = null;
+  if (current) {
+    void current.sink.abort().catch(() => undefined);
+  }
 }
 
 function triggerBlobDownload(blob: Blob, fileName: string): void {
@@ -85,11 +102,7 @@ export default function ReceiveRoomPage({
   >([]);
 
   const pendingOfferRef = useRef<PendingOfferState | null>(null);
-  const activeSinkRef = useRef<{
-    id: string;
-    sink: FileSink;
-    isMemory: boolean;
-  } | null>(null);
+  const activeSinkRef = useRef<ActiveSinkRef | null>(null);
   const receiverRef = useRef<PersistentReceiver | null>(null);
 
   useEffect(() => {
@@ -190,6 +203,7 @@ export default function ReceiveRoomPage({
             },
             onError: (err) => {
               if (disposed) return;
+              releaseActiveSink(activeSinkRef);
               setActiveTransfer(null);
               setErrorMessage(err.message);
             },
@@ -200,6 +214,7 @@ export default function ReceiveRoomPage({
                 pendingOfferRef.current = null;
                 setPendingOffer(null);
               }
+              releaseActiveSink(activeSinkRef);
               setActiveTransfer(null);
               setPhase("disconnected");
               setErrorMessage(
@@ -235,6 +250,7 @@ export default function ReceiveRoomPage({
       }
       receiver?.dispose();
       receiverRef.current = null;
+      releaseActiveSink(activeSinkRef);
       established?.close();
       signaling?.close();
     };
@@ -370,21 +386,27 @@ export default function ReceiveRoomPage({
                 <p className="text-xs font-medium tracking-wide text-neutral-500 uppercase">
                   Gelen Dosya Teklifi
                 </p>
-                <p className="break-all text-base font-semibold">
-                  {pendingOffer.name}
-                </p>
-                <p className="text-xs text-neutral-600 dark:text-neutral-400">
-                  Boyut: {formatBytes(pendingOffer.size)}
-                </p>
+                <div className="flex items-start gap-3">
+                  <FileIcon name={pendingOffer.name} className="mt-0.5 h-6 w-6 shrink-0 text-neutral-500" />
+                  <div className="min-w-0">
+                    <p className="break-all text-base font-semibold">
+                      {pendingOffer.name}
+                    </p>
+                    <p className="text-xs text-neutral-600 dark:text-neutral-400">
+                      Boyut: {formatBytes(pendingOffer.size)}
+                    </p>
+                  </div>
+                </div>
               </div>
 
-              {!savePickerSupported &&
-                pendingOffer.size >= LARGE_FILE_WARNING_BYTES && (
-                  <p className="rounded-lg border border-amber-300 bg-amber-50 p-2.5 text-xs text-amber-800 dark:border-amber-800 dark:bg-amber-950/40 dark:text-amber-300">
-                    Bu tarayıcıda büyük dosya riskli, Chrome/Edge masaüstü
-                    önerilir.
-                  </p>
-                )}
+              {shouldWarnMemoryMode(pendingOffer.size, !savePickerSupported) && (
+                <p
+                  role="alert"
+                  className="rounded-lg border border-amber-300 bg-amber-50 p-2.5 text-xs text-amber-800 dark:border-amber-800 dark:bg-amber-950/40 dark:text-amber-300"
+                >
+                  {MEMORY_SINK_WARNING_TEXT}
+                </p>
+              )}
 
               <div className="flex gap-2">
                 <button
@@ -408,13 +430,16 @@ export default function ReceiveRoomPage({
           {activeTransfer && (
             <div className="space-y-2.5 rounded-xl border border-neutral-200 p-4 dark:border-neutral-800">
               <div className="flex items-start justify-between gap-2">
-                <div className="min-w-0">
-                  <p className="truncate text-sm font-medium">
-                    {activeTransfer.name}
-                  </p>
-                  <p className="text-xs text-neutral-500 dark:text-neutral-400">
-                    {formatBytes(activeTransfer.size)}
-                  </p>
+                <div className="flex min-w-0 items-start gap-2.5">
+                  <FileIcon name={activeTransfer.name} />
+                  <div className="min-w-0">
+                    <p className="truncate text-sm font-medium">
+                      {activeTransfer.name}
+                    </p>
+                    <p className="text-xs text-neutral-500 dark:text-neutral-400">
+                      {formatBytes(activeTransfer.size)}
+                    </p>
+                  </div>
                 </div>
                 <button
                   type="button"
@@ -435,15 +460,11 @@ export default function ReceiveRoomPage({
                       }}
                     />
                   </div>
-                  <div className="flex justify-between text-xs text-neutral-500 dark:text-neutral-400">
-                    <span>
-                      %{activeTransfer.progress.percent.toFixed(1)} ·{" "}
-                      {formatSpeed(activeTransfer.progress.bytesPerSecond)}
-                    </span>
-                    <span>
-                      Kalan: {formatEta(activeTransfer.progress.etaSeconds)}
-                    </span>
-                  </div>
+                  <p className="text-xs text-neutral-500 dark:text-neutral-400">
+                    %{activeTransfer.progress.percent.toFixed(1)} ·{" "}
+                    {formatSpeed(activeTransfer.progress.bytesPerSecond)} · Kalan:{" "}
+                    {formatEta(activeTransfer.progress.etaSeconds)}
+                  </p>
                 </>
               ) : (
                 <p className="text-xs text-neutral-500">Aktarım başlıyor...</p>
@@ -471,8 +492,9 @@ export default function ReceiveRoomPage({
                 className="rounded-lg border border-neutral-200 p-3.5 text-sm dark:border-neutral-800"
               >
                 <div className="flex items-center justify-between gap-2">
-                  <span className="truncate font-medium">
-                    {res.metadata?.name ?? "Dosya"}
+                  <span className="flex min-w-0 items-center gap-2 font-medium">
+                    <FileIcon name={res.metadata?.name ?? ""} />
+                    <span className="truncate">{res.metadata?.name ?? "Dosya"}</span>
                   </span>
                   <span className="shrink-0 text-xs text-neutral-500">
                     {res.metadata ? formatBytes(res.metadata.size) : ""}

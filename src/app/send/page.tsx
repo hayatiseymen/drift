@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import QRCode from "qrcode";
+import { FileIcon } from "@/components/FileIcon";
 import {
   formatBytes,
   formatEta,
@@ -46,6 +47,7 @@ export default function SendPage() {
 
   const [queue, setQueue] = useState<QueueItem[]>([]);
   const [isSending, setIsSending] = useState(false);
+  const [dragOver, setDragOver] = useState(false);
 
   const qrCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const peerRef = useRef<EstablishedPeer | null>(null);
@@ -368,9 +370,25 @@ export default function SendPage() {
             </button>
           </div>
 
-          <label className="flex cursor-pointer flex-col items-center justify-center rounded-xl border-2 border-dashed border-neutral-300 px-4 py-8 text-center transition hover:border-neutral-500 dark:border-neutral-700 dark:hover:border-neutral-500">
+          <label
+            onDragOver={(e) => {
+              e.preventDefault();
+              setDragOver(true);
+            }}
+            onDragLeave={() => setDragOver(false)}
+            onDrop={(e) => {
+              e.preventDefault();
+              setDragOver(false);
+              handleFilesSelected(e.dataTransfer.files);
+            }}
+            className={`flex cursor-pointer flex-col items-center justify-center rounded-xl border-2 border-dashed px-4 py-8 text-center transition ${
+              dragOver
+                ? "border-neutral-900 bg-neutral-100 dark:border-neutral-100 dark:bg-neutral-900"
+                : "border-neutral-300 hover:border-neutral-500 dark:border-neutral-700 dark:hover:border-neutral-500"
+            }`}
+          >
             <span className="text-sm font-medium">
-              Gönderilecek dosyaları seçin
+              {dragOver ? "Bırakarak gönderin" : "Gönderilecek dosyaları seçin veya buraya sürükleyin"}
             </span>
             <span className="mt-1 text-xs text-neutral-500 dark:text-neutral-400">
               Birden fazla dosya seçebilirsiniz; dosyalar sırayla gönderilir.
@@ -394,7 +412,8 @@ export default function SendPage() {
                   className="rounded-lg border border-neutral-200 p-3.5 text-sm dark:border-neutral-800"
                 >
                   <div className="flex items-start justify-between gap-3">
-                    <div className="min-w-0">
+                    <FileIcon name={item.file.name} />
+                    <div className="min-w-0 flex-1">
                       <p className="truncate font-medium">{item.file.name}</p>
                       <p className="text-xs text-neutral-500 dark:text-neutral-400">
                         {formatBytes(item.file.size)}
@@ -428,14 +447,10 @@ export default function SendPage() {
                               style={{ width: `${item.progress.percent.toFixed(1)}%` }}
                             />
                           </div>
-                          <div className="flex justify-between text-xs text-neutral-500 dark:text-neutral-400">
-                            <span>
-                              %{item.progress.percent.toFixed(1)} ·{" "}
-                              {formatSpeed(item.progress.bytesPerSecond)}
-                            </span>
-                            <span>
-                              Kalan: {formatEta(item.progress.etaSeconds)}
-                            </span>
+                          <div className="text-xs text-neutral-500 dark:text-neutral-400">
+                            %{item.progress.percent.toFixed(1)} ·{" "}
+                            {formatSpeed(item.progress.bytesPerSecond)} · Kalan:{" "}
+                            {formatEta(item.progress.etaSeconds)}
                           </div>
                         </>
                       ) : (

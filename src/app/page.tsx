@@ -3,6 +3,7 @@
 import { useState, type FormEvent } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
+import { PrivacyModal } from "@/components/PrivacyModal";
 import {
   isValidRoomCode,
   normalizeRoomCode,
@@ -16,6 +17,7 @@ export default function HomePage() {
   const router = useRouter();
   const [codeInput, setCodeInput] = useState("");
   const [codeError, setCodeError] = useState<string | null>(null);
+  const [privacyOpen, setPrivacyOpen] = useState(false);
 
   const handleCodeChange = (raw: string) => {
     const normalized = raw.toUpperCase();
@@ -117,8 +119,19 @@ export default function HomePage() {
         </section>
       </div>
 
-      <footer className="flex items-center justify-between pt-2 text-xs text-neutral-500 dark:text-neutral-500">
-        <span>Aynı ağda doğrudan WebRTC aktarımı (v1)</span>
+      <p className="text-center text-[11px] tracking-wide text-neutral-400 dark:text-neutral-600">
+        Sunucuda saklanmaz · Uçtan uca şifreli · Kayıpsız · Boyut sınırı yok ·
+        Hesap gerektirmez
+      </p>
+
+      <footer className="flex items-center justify-between gap-3 pt-2 text-xs text-neutral-500 dark:text-neutral-500">
+        <button
+          type="button"
+          onClick={() => setPrivacyOpen(true)}
+          className="underline decoration-neutral-400 underline-offset-2 hover:text-neutral-800 dark:hover:text-neutral-300"
+        >
+          Gizlilik &amp; Nasıl Çalışır?
+        </button>
         <Link
           href="/dev/loopback"
           className="underline decoration-neutral-400 underline-offset-2 hover:text-neutral-800 dark:hover:text-neutral-300"
@@ -126,6 +139,8 @@ export default function HomePage() {
           Yerel test
         </Link>
       </footer>
+
+      {privacyOpen && <PrivacyModal onClose={() => setPrivacyOpen(false)} />}
     </main>
   );
 }

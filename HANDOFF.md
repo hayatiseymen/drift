@@ -22,7 +22,15 @@
   - `src/app/send/page.tsx`: Tek oda kodu, `qrcode` ile QR kod, link/kod kopyalama, çoklu dosya seçici, sıralı gönderim kuyruğu, ilerleme/hız/kalan süre/iptal, kopma bildirimi.
   - `src/app/r/[code]/page.tsx`: Kod doğrulama, gelen teklif kartı, "Kabul Et" tıklama işleyicisinde doğrudan `showSaveFilePicker` (`SaveFilePickerSink`), desteklemeyen tarayıcılarda `MemorySink` + indirme yedeği, 500 MiB büyük dosya uyarısı, SHA-256 doğrulama sonuçları.
 
-## Ertelenen İyileştirmeler (Görev 3)
+## Ne Yapıldı (Görev 3)
+
+- **Sinyalizasyon:** `signaling/rate-limit.ts` (harici kütüphanesiz kayan pencere), IP başına dakikada 20 `join` / 10 `create`; aşımda `{type:"error", reason:"RATE_LIMITED", retryAfterSec}`. `signaling/client-ip.ts`: `x-forwarded-for` **son** girdisini okur (`TRUST_PROXY=false` ile kapatılır). `signaling/room-code.ts` bağımsız kopya; `src/` içe aktarımı kalktı (sabit eşitliği `signaling/room-code.test.ts` ile doğrulanır). İstemci `RATE_LIMITED` için Türkçe uyarı gösterir.
+- **Bellek koruması:** `MemorySink` modunda 200 MiB üzeri teklifte uyarı (`shouldWarnMemoryMode`, kabul/red serbest). Sayfa `releaseActiveSink` ile hata/kopma/ayrılmada açık sink'i `abort()` eder; `createReceiver` zaten iptal/kopma/dispose'da `abort()` çağırır (testlerle kanıtlı).
+- **Arayüz:** ana sayfada güven şeridi ve "Gizlilik & Nasıl Çalışır?" modalı (`src/components/PrivacyModal.tsx`), satır içi SVG dosya türü ikonları (`FileIcon.tsx`, `getFileKind`), gönderici sürükle-bırak vurgusu, hızın yanında ETA.
+- **Testler:** `signaling/rate-limit.test.ts`, `signaling/room-code.test.ts`, `src/lib/cleanup.test.ts`. Toplam 68 Vitest; `eslint`, `tsc --noEmit`, `npm run build` temiz.
+- **Doküman:** kök `README.md` (Türkçe).
+
+## Ertelenen İyileştirmeler
 
 - **Alıcı tarafı geri basınç:** Yavaş `sink.write` durumunda alıcı kuyruğunun bellekte sınırsız büyümesini önleyecek sınır/geri basınç mekanizması.
 - **Ölçüm ve README:** SPEC kalite kriteri #6 (dosya boyutu, süre, MB/s, cihaz/ağ ölçümleri ve iPhone HEIC bulguları).
@@ -37,9 +45,11 @@
 
 ## Bilinen Sorunlar / Doğrulanmayanlar
 
-- `showSaveFilePicker` yolu (Chrome/Edge masaüstü alıcı, "Kabul Et" tıklama işleyicisi) gerçek iki cihazlı akışta (**Doğrulanmadı**). Brave ve Zen bu API'yi sunmadığı için yukarıdaki testler `MemorySink` yedeğini kapsar (çıkarım; sekmede doğrulanmadı).
+- `showSaveFilePicker` yolu: **Edge masaüstünde "Doğrudan diske akış" ile doğrulandı** (kullanıcı testi, Görev 2 sonrası). Brave/Zen `MemorySink` yedeğini kullanır. Chrome ayrıca denenmedi (Edge ile aynı Chromium API'si).
 - Telefonun alıcı olduğu yön ve telefonda indirme davranışı (iOS Safari'de aktarım bittikten sonra programatik `<a download>` engellenebilir) (**Doğrulanmadı**).
 - Büyük dosya (≥ 100 MiB / 1 GB) ile geri basınç ve bellek profili (**Doğrulanmadı**). Alıcı tarafı geri basınç yok; `MemorySink` tüm dosyayı bellekte tutar.
 - Aktarım ortasında sekme kapatıldığında karşı tarafta hata gösterimi (**Doğrulanmadı**).
-- Sinyalizasyon sunucusunda hız sınırı yok: oda kodu 31^6 (~887 milyon) kombinasyon ve 10 dk ömürlü; herkese açık barındırmadan önce IP başına `join` hız sınırı eklenmeli.
-- `signaling/rooms.ts`, `../src/lib/room-code` dosyasını içe aktarır; dağıtımda `src/lib/room-code.ts` de pakete dahil edilmeli.
+- Hız sınırı bellek içidir (çoklu örnekte paylaşılmaz) ve birim testlidir; gerçek proxy (Render/Fly.io) arkasında `x-forwarded-for` davranışı **doğrulanmadı**.
+- 200 MiB uyarısı ve kopma temizliği birim testlidir; gerçek tarayıcıda büyük dosyayla **doğrulanmadı**.
+- Arayüz cilası (modal, ikonlar, sürükle-bırak) tarayıcıda gözle **doğrulanmadı**; yalnızca derleme/lint ile kontrol edildi.
+- Eşleşme sunucusu henüz canlıya dağıtılmadı; TURN yok (simetrik NAT'ta bağlantı kurulamayabilir).

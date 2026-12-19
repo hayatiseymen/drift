@@ -42,6 +42,8 @@ export function signalingErrorToTurkish(reason: string): string {
       return "Geçersiz oda kodu. 6 karakterli geçerli bir kod girin.";
     case "message-too-large":
       return "Sinyal mesajı izin verilen boyutu aştı.";
+    case "RATE_LIMITED":
+      return "Çok fazla deneme yaptınız. Lütfen bir dakika bekleyip tekrar deneyin.";
     case "not-in-room":
       return "Oda bağlantısı geçersiz. Lütfen yeniden deneyin.";
     default:
