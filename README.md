@@ -4,6 +4,11 @@ Tarayıcıda çalışan, iki cihaz arasında dosyaları **orijinal haliyle (kay�
 
 > Sunucuda saklanmaz · Uçtan uca şifreli · Kayıpsız · Boyut sınırı yok · Hesap gerektirmez
 
+<p align="center">
+  <img width="8000" alt="Drift ana ekran" src="https://github.com/user-attachments/assets/8fc9517a-d604-4f83-9904-83dd67965375" />
+</p>
+
+
 ## Nasıl Çalışır?
 
 1. Gönderen `/send` sayfasında 6 karakterli bir oda kodu ve QR kod oluşturur.
