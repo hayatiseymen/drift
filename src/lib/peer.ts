@@ -4,6 +4,8 @@ import type { DataChannelLike } from "./transfer";
 
 export const ICE_SERVERS: RTCIceServer[] = [
   { urls: "stun:stun.l.google.com:19302" },
+  { urls: "stun:stun1.l.google.com:19302" },
+  { urls: "stun:stun.cloudflare.com:3478" },
 ];
 
 export const ICE_TIMEOUT_MS = 15_000;

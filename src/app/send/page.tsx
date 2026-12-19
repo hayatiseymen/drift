@@ -87,7 +87,9 @@ export default function SendPage() {
       if (disposed) return;
       void (async () => {
         try {
-          signaling = await SignalingClient.connect();
+          signaling = await SignalingClient.connect(undefined, {
+            signal: abortController.signal,
+          });
           if (disposed) {
             signaling.close();
             return;
@@ -341,7 +343,7 @@ export default function SendPage() {
 
               <p className="text-xs text-neutral-500 dark:text-neutral-400">
                 {phase === "connecting-signaling" &&
-                  "Eşleşme sunucusuna bağlanılıyor..."}
+                  "Sunucuya bağlanılıyor..."}
                 {phase === "waiting-peer" &&
                   "Alıcının QR kodu okutması veya kodu girmesi bekleniyor (10 dk geçerli)."}
                 {phase === "negotiating" &&

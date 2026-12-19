@@ -132,12 +132,14 @@ export default function HomePage() {
         >
           Gizlilik &amp; Nasıl Çalışır?
         </button>
-        <Link
-          href="/dev/loopback"
-          className="underline decoration-neutral-400 underline-offset-2 hover:text-neutral-800 dark:hover:text-neutral-300"
-        >
-          Yerel test
-        </Link>
+        {process.env.NODE_ENV === "development" && (
+          <Link
+            href="/dev/loopback"
+            className="underline decoration-neutral-400 underline-offset-2 hover:text-neutral-800 dark:hover:text-neutral-300"
+          >
+            Yerel test
+          </Link>
+        )}
       </footer>
 
       {privacyOpen && <PrivacyModal onClose={() => setPrivacyOpen(false)} />}

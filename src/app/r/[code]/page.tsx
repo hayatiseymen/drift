@@ -126,7 +126,9 @@ export default function ReceiveRoomPage({
       if (disposed) return;
       void (async () => {
         try {
-          signaling = await SignalingClient.connect();
+          signaling = await SignalingClient.connect(undefined, {
+            signal: abortController.signal,
+          });
           if (disposed) {
             signaling.close();
             return;
@@ -351,7 +353,7 @@ export default function ReceiveRoomPage({
         <section className="rounded-xl border border-neutral-200 p-5 text-center dark:border-neutral-800">
           <p className="text-sm font-medium">
             {phase === "connecting-signaling"
-              ? "Odaya bağlanılıyor..."
+              ? "Sunucuya bağlanılıyor..."
               : "Gönderici ile doğrudan WebRTC bağlantısı kuruluyor..."}
           </p>
           <p className="mt-1 text-xs text-neutral-500 dark:text-neutral-400">

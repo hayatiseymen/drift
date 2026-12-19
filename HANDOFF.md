@@ -30,6 +30,15 @@
 - **Testler:** `signaling/rate-limit.test.ts`, `signaling/room-code.test.ts`, `src/lib/cleanup.test.ts`. Toplam 68 Vitest; `eslint`, `tsc --noEmit`, `npm run build` temiz.
 - **Doküman:** kök `README.md` (Türkçe).
 
+## Ne Yapıldı (Görev 4 — Canlıya Alma Hazırlığı: Render + Vercel)
+
+- **Sinyalizasyon (`signaling/server.ts`, `package.json`):** HTTP sunucusu üzerine kurulu WebSocket sunucusu, `GET /health` → `200 OK` (`{"status":"ok"}`), `PORT` (varsayılan `8787`) ve `0.0.0.0` dinleme, `TRUST_PROXY` varsayılan açık, `npm run start:signaling` script'i eklendi.
+- **Uzaktan P2P & Cold-Start (`src/lib/peer.ts`, `src/lib/signaling-client.ts`):** `ICE_SERVERS` listesine `stun:stun.l.google.com:19302`, `stun:stun1.l.google.com:19302` ve `stun:stun.cloudflare.com:3478` eklendi. `SignalingClient.connect` 60 sn toplam bütçe ve 2 sn yeniden deneme ile Render ücretsiz plan uyanma süresini karşılar; `AbortSignal` destekler; gönderici/alıcı ekranları `"Sunucuya bağlanılıyor..."` durumunu gösterir.
+- **Üretim arayüzü (`src/app/page.tsx`):** `"Yerel test"` bağlantısı yalnızca `process.env.NODE_ENV === "development"` ortamında görünür.
+- **Ortam Değişkenleri (Render + Vercel):**
+  - **Render (Sinyalizasyon Web Service):** Başlatma komutu `npm run start:signaling`, sağlık kontrolü yolu `/health`. `PORT` Render tarafından otomatik atanır (yerelde varsayılan `8787`). `TRUST_PROXY` varsayılan olarak etkindir (`false` verilmedikçe).
+  - **Vercel (Next.js Uygulaması):** `NEXT_PUBLIC_SIGNALING_URL` = `wss://<render-servis-adi>.onrender.com` (tanımlı değilse yerel geliştirme fallback'i `ws(s)://<hostname>:8787` çalışır).
+
 ## Ertelenen İyileştirmeler
 
 - **Alıcı tarafı geri basınç:** Yavaş `sink.write` durumunda alıcı kuyruğunun bellekte sınırsız büyümesini önleyecek sınır/geri basınç mekanizması.

@@ -8,6 +8,7 @@
     "start": "next start",
     "lint": "eslint .",
     "signaling": "tsx signaling/server.ts",
+    "start:signaling": "tsx signaling/server.ts",
     "test": "vitest run",
     "test:watch": "vitest"
   },

@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   establishPeerConnection,
+  ICE_SERVERS,
   ICE_TIMEOUT_ERROR_MESSAGE,
   type DataChannelEventLike,
   type IceCandidateEventLike,
@@ -150,6 +151,17 @@ class FakePeerConnection implements PeerConnectionLike {
 
 afterEach(() => {
   vi.useRealTimers();
+});
+
+describe("ICE_SERVERS", () => {
+  it("uzaktan eşleşme için Google ve Cloudflare STUN sunucularını içerir", () => {
+    const urls = ICE_SERVERS.flatMap((s) =>
+      Array.isArray(s.urls) ? s.urls : [s.urls],
+    );
+    expect(urls).toContain("stun:stun.l.google.com:19302");
+    expect(urls).toContain("stun:stun1.l.google.com:19302");
+    expect(urls).toContain("stun:stun.cloudflare.com:3478");
+  });
 });
 
 describe("establishPeerConnection", () => {

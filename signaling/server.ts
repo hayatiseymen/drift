@@ -1,18 +1,31 @@
+import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { WebSocketServer, type RawData } from "ws";
 import { getClientIp } from "./client-ip";
 import { MAX_MESSAGE_BYTES, RoomManager } from "./rooms";
 
-const PORT = Number.parseInt(process.env.PORT ?? "8787", 10);
+const parsedPort = Number.parseInt(process.env.PORT ?? "8787", 10);
+const PORT = Number.isFinite(parsedPort) ? parsedPort : 8787;
 const HOST = process.env.HOST ?? "0.0.0.0";
 const PRUNE_INTERVAL_MS = 30 * 1000;
 // Render / Fly.io gibi bir proxy arkasında x-forwarded-for okunur.
 // Sunucu doğrudan internete açıksa TRUST_PROXY=false verin (başlık sahte yazılabilir).
 const TRUST_PROXY = process.env.TRUST_PROXY !== "false";
 
+function handleHttpRequest(req: IncomingMessage, res: ServerResponse): void {
+  const pathname = (req.url ?? "/").split("?")[0];
+  if ((req.method === "GET" || req.method === "HEAD") && pathname === "/health") {
+    res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
+    res.end(req.method === "HEAD" ? undefined : JSON.stringify({ status: "ok" }));
+    return;
+  }
+  res.writeHead(404, { "Content-Type": "application/json; charset=utf-8" });
+  res.end(JSON.stringify({ error: "not-found" }));
+}
+
 const manager = new RoomManager();
+const server = createServer(handleHttpRequest);
 const wss = new WebSocketServer({
-  host: HOST,
-  port: Number.isFinite(PORT) ? PORT : 8787,
+  server,
   maxPayload: MAX_MESSAGE_BYTES + 1024,
 });
 
@@ -20,11 +33,11 @@ const pruneTimer = setInterval(() => {
   manager.pruneExpired();
 }, PRUNE_INTERVAL_MS);
 
-wss.on("listening", () => {
-  const addr = wss.address();
+server.listen(PORT, HOST, () => {
+  const addr = server.address();
   const display =
     typeof addr === "string" ? addr : `${addr?.address ?? HOST}:${addr?.port ?? PORT}`;
-  console.log(`[drift-signaling] Dinleniyor: ws://${display}`);
+  console.log(`[drift-signaling] Dinleniyor: ws://${display} (health: /health)`);
 });
 
 wss.on("connection", (ws, req) => {
@@ -56,7 +69,9 @@ wss.on("connection", (ws, req) => {
 function shutdown(): void {
   clearInterval(pruneTimer);
   wss.close(() => {
-    process.exit(0);
+    server.close(() => {
+      process.exit(0);
+    });
   });
 }
 

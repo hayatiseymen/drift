@@ -16,7 +16,15 @@ export interface SignalingTransport {
   close(): void;
 }
 
-const DEFAULT_CONNECT_TIMEOUT_MS = 10_000;
+export interface SignalingConnectOptions {
+  timeoutMs?: number;
+  retryDelayMs?: number;
+  signal?: AbortSignal;
+}
+
+// Render ücretsiz plan cold-start (~30-50 sn) süresini karşılamak için 60 sn toplam bütçe.
+export const DEFAULT_CONNECT_TIMEOUT_MS = 60_000;
+export const DEFAULT_RETRY_DELAY_MS = 2_000;
 
 export function getSignalingUrl(): string {
   const configured = process.env.NEXT_PUBLIC_SIGNALING_URL?.trim();
@@ -174,58 +182,147 @@ export class SignalingClient implements SignalingTransport {
 
   static connect(
     url: string = getSignalingUrl(),
-    timeoutMs: number = DEFAULT_CONNECT_TIMEOUT_MS,
+    timeoutMsOrOptions: number | SignalingConnectOptions = DEFAULT_CONNECT_TIMEOUT_MS,
   ): Promise<SignalingClient> {
+    const opts: SignalingConnectOptions =
+      typeof timeoutMsOrOptions === "number"
+        ? { timeoutMs: timeoutMsOrOptions }
+        : timeoutMsOrOptions;
+    const timeoutMs = opts.timeoutMs ?? DEFAULT_CONNECT_TIMEOUT_MS;
+    const retryDelayMs = opts.retryDelayMs ?? DEFAULT_RETRY_DELAY_MS;
+    const signal = opts.signal;
+
     return new Promise<SignalingClient>((resolve, reject) => {
-      let settled = false;
-      let ws: WebSocket;
-      try {
-        ws = new WebSocket(url);
-      } catch {
-        reject(new Error(`Eşleşme sunucusuna bağlanılamadı (${url}).`));
+      if (signal?.aborted) {
+        reject(new DOMException("Bağlantı iptal edildi.", "AbortError"));
         return;
       }
 
-      const timer = setTimeout(() => {
+      let settled = false;
+      let activeWs: WebSocket | null = null;
+      let attemptTimer: ReturnType<typeof setTimeout> | null = null;
+      let retryTimer: ReturnType<typeof setTimeout> | null = null;
+      const deadline = Date.now() + timeoutMs;
+
+      const clearTimers = () => {
+        if (attemptTimer !== null) {
+          clearTimeout(attemptTimer);
+          attemptTimer = null;
+        }
+        if (retryTimer !== null) {
+          clearTimeout(retryTimer);
+          retryTimer = null;
+        }
+      };
+
+      const finishResolve = (client: SignalingClient) => {
         if (settled) return;
         settled = true;
-        try {
-          ws.close();
-        } catch {
-          // yoksay
+        clearTimers();
+        signal?.removeEventListener("abort", onAbort);
+        resolve(client);
+      };
+
+      const finishReject = (err: Error) => {
+        if (settled) return;
+        settled = true;
+        clearTimers();
+        signal?.removeEventListener("abort", onAbort);
+        if (activeWs) {
+          try {
+            activeWs.close();
+          } catch {
+            // yoksay
+          }
+          activeWs = null;
         }
-        reject(
-          new Error(
-            "Eşleşme sunucusuna bağlanılamadı (zaman aşımı). Sunucunun çalıştığından emin olun.",
-          ),
-        );
-      }, timeoutMs);
+        reject(err);
+      };
 
-      ws.addEventListener(
-        "open",
-        () => {
-          if (settled) return;
-          settled = true;
-          clearTimeout(timer);
-          resolve(new SignalingClient(ws));
-        },
-        { once: true },
-      );
+      const onAbort = () => {
+        finishReject(new DOMException("Bağlantı iptal edildi.", "AbortError"));
+      };
 
-      ws.addEventListener(
-        "error",
-        () => {
-          if (settled) return;
-          settled = true;
-          clearTimeout(timer);
-          reject(
+      signal?.addEventListener("abort", onAbort, { once: true });
+
+      const attempt = () => {
+        if (settled) return;
+        const remaining = deadline - Date.now();
+        if (remaining <= 0) {
+          finishReject(
             new Error(
-              "Eşleşme sunucusuna bağlanılamadı. Sunucunun açık olduğundan emin olun.",
+              "Eşleşme sunucusuna bağlanılamadı (zaman aşımı). Sunucunun çalıştığından emin olun.",
             ),
           );
-        },
-        { once: true },
-      );
+          return;
+        }
+
+        let ws: WebSocket;
+        try {
+          ws = new WebSocket(url);
+        } catch {
+          finishReject(new Error(`Eşleşme sunucusuna bağlanılamadı (${url}).`));
+          return;
+        }
+
+        activeWs = ws;
+        let attemptDone = false;
+
+        attemptTimer = setTimeout(() => {
+          if (settled || attemptDone) return;
+          attemptDone = true;
+          finishReject(
+            new Error(
+              "Eşleşme sunucusuna bağlanılamadı (zaman aşımı). Sunucunun çalıştığından emin olun.",
+            ),
+          );
+        }, remaining);
+
+        const scheduleRetry = () => {
+          if (settled || attemptDone) return;
+          attemptDone = true;
+          clearTimers();
+          if (activeWs === ws) {
+            activeWs = null;
+          }
+          try {
+            ws.close();
+          } catch {
+            // yoksay
+          }
+
+          const remainingAfter = deadline - Date.now();
+          if (remainingAfter <= 0) {
+            finishReject(
+              new Error(
+                "Eşleşme sunucusuna bağlanılamadı. Sunucunun açık olduğundan emin olun.",
+              ),
+            );
+            return;
+          }
+
+          retryTimer = setTimeout(() => {
+            retryTimer = null;
+            attempt();
+          }, Math.min(retryDelayMs, remainingAfter));
+        };
+
+        ws.addEventListener(
+          "open",
+          () => {
+            if (settled || attemptDone) return;
+            attemptDone = true;
+            activeWs = null;
+            finishResolve(new SignalingClient(ws));
+          },
+          { once: true },
+        );
+
+        ws.addEventListener("error", scheduleRetry, { once: true });
+        ws.addEventListener("close", scheduleRetry, { once: true });
+      };
+
+      attempt();
     });
   }
 
